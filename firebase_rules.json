@@ -102,6 +102,21 @@
         ".write": "auth != null && auth.token.email === $staffId + '@staff.local'"
       }
     },
+    "salesPhotoViewers": {
+      ".read": "auth != null && auth.token.email === '392@staff.local'",
+      ".write": "auth != null && auth.token.email === '392@staff.local'",
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid"
+      }
+    },
+    "salesPhotoIndex": {
+      ".read": "auth != null && (auth.token.email === '392@staff.local' || root.child('salesPhotoViewers/' + auth.uid).val() === true)",
+      ".write": "auth != null && (auth.token.email === '392@staff.local' || root.child('salesPhotoViewers/' + auth.uid).val() === true)"
+    },
+    "salesPhotoData": {
+      ".read": "auth != null && (auth.token.email === '392@staff.local' || root.child('salesPhotoViewers/' + auth.uid).val() === true)",
+      ".write": "auth != null && (auth.token.email === '392@staff.local' || root.child('salesPhotoViewers/' + auth.uid).val() === true)"
+    },
     "$other": {
       ".read": false,
       ".write": false

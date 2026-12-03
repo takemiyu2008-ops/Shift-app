@@ -9229,3 +9229,182 @@ body.print-layout .shift-bar .shift-time {
 @media print {
     .toast-container { display: none; }
 }
+
+/* ========================================
+   販売記録アルバム
+   ======================================== */
+.sales-photo-section .advisor-header.sub-header {
+    background: linear-gradient(135deg, rgba(16, 185, 129, 0.15), rgba(52, 211, 153, 0.08));
+    border-left: 3px solid var(--success);
+}
+
+.sales-photo-toolbar,
+.sales-photo-filters,
+.sales-photo-pick,
+.sales-photo-kind-radios {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+}
+
+.sales-photo-toolbar { margin-bottom: 12px; }
+.sales-photo-filters { margin-bottom: 16px; }
+
+.sales-photo-chip,
+.sales-photo-tag-select {
+    padding: 6px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    font-size: 0.85rem;
+    cursor: pointer;
+}
+
+.sales-photo-chip.active {
+    background: var(--accent-primary);
+    border-color: var(--accent-primary);
+    color: #fff;
+}
+
+.sales-photo-lookback {
+    margin-bottom: 20px;
+    padding: 12px;
+    border: 1px solid var(--success);
+    border-radius: var(--radius-md);
+    background: rgba(16, 185, 129, 0.08);
+}
+
+.sales-photo-heading {
+    margin: 0 0 10px;
+    font-size: 0.95rem;
+    color: var(--text-primary);
+}
+
+.sales-photo-lookback + .sales-photo-heading,
+.sales-photo-grid + .sales-photo-heading {
+    margin-top: 20px;
+}
+
+.sales-photo-heading span {
+    margin-left: 6px;
+    font-size: 0.8rem;
+    font-weight: normal;
+    color: var(--text-muted);
+}
+
+.sales-photo-empty,
+.sales-photo-hint {
+    margin: 0 0 12px;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.sales-photo-empty { margin-bottom: 0; }
+
+.sales-photo-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+    gap: 10px;
+}
+
+.sales-photo-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.sales-photo-card:hover { border-color: var(--accent-primary); }
+
+.sales-photo-card img,
+.sales-photo-noimg {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    object-fit: cover;
+    border-radius: 4px;
+    background: var(--bg-primary);
+}
+
+.sales-photo-noimg {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+}
+
+.sales-photo-card-meta {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+
+.sales-photo-card-title {
+    font-size: 0.85rem;
+    line-height: 1.3;
+    overflow-wrap: anywhere;
+}
+
+.sales-photo-preview img {
+    display: block;
+    max-width: 100%;
+    max-height: 240px;
+    margin-top: 10px;
+    border-radius: var(--radius-sm);
+}
+
+/* 詳細の写真。タップで拡大し、枠の中をスクロールして細かい数字を読む */
+.sales-photo-viewer {
+    max-height: 60vh;
+    margin-bottom: 6px;
+    overflow: auto;
+    border-radius: var(--radius-sm);
+    background: var(--bg-primary);
+    cursor: zoom-in;
+    -webkit-overflow-scrolling: touch;
+}
+
+.sales-photo-viewer img {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+.sales-photo-viewer.zoomed { cursor: zoom-out; }
+.sales-photo-viewer.zoomed img { width: 250%; max-width: none; }
+
+.sales-photo-viewer-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 50vh;
+    margin-bottom: 16px;
+    overflow-y: auto;
+}
+
+@media print {
+    .sales-photo-section { display: none !important; }
+}
+
+/* .form-group の入力欄用スタイル（幅100%・大きな余白）をラジオボタンに効かせない */
+.form-group .sales-photo-kind-radios label {
+    display: flex;
+    margin-bottom: 0;
+    color: var(--text-primary);
+}
+
+.form-group .sales-photo-kind-radios input[type="radio"],
+.sales-photo-viewer-list input[type="checkbox"] {
+    width: auto;
+    margin: 0;
+    padding: 0;
+    accent-color: var(--accent-primary);
+}

@@ -209,6 +209,8 @@ function renderUserLoginList(users) {
 }
 
 // ログイン後に自動で管理者モードで開始する従業員番号のリスト
+// ※ 販売記録アルバムのルール（firebase_rules.json の salesPhoto* 3キー）は、この番号を
+//    '392@staff.local' として直書きしている。店長が代わるときはルール側も直して再デプロイすること。
 const AUTO_ADMIN_STAFF_IDS = ['392'];
 
 // 従業員番号をメールアドレスに変換
@@ -346,6 +348,9 @@ auth.onAuthStateChanged((user) => {
                 render();
                 fetchWeatherData();
 
+                // 販売記録アルバムを見られる人かどうかを確認し、該当者にだけ欄を出す
+                initSalesPhotoAccess();
+
                 // 本当のログイン時だけ、未読のお知らせをポップアップ表示（リロードでは出さない）
                 if (isFreshLogin) showLoginAnnouncements(user.uid, userData);
 
@@ -405,6 +410,7 @@ auth.onAuthStateChanged((user) => {
             if (typeof dataRefKeys !== 'undefined') dataRefKeys.forEach(key => { state[key] = []; });
         }
         if (dataListenersAttached && typeof detachDataListeners === 'function') detachDataListeners();
+        if (typeof resetSalesPhotos === 'function') resetSalesPhotos();
 
         clearLoginRecorded();
 
@@ -846,6 +852,11 @@ const USAGE_FEATURES = {
     'add_new_product': { name: '週次インテリジェンス（マクロ環境）追加', category: 'レポート', icon: '➕' },
     'edit_new_product': { name: '週次インテリジェンス（マクロ環境）編集', category: 'レポート', icon: '✏️' },
     'delete_new_product': { name: '週次インテリジェンス（マクロ環境）削除', category: 'レポート', icon: '🗑️' },
+    // 販売記録アルバム
+    'view_sales_photo': { name: '販売記録アルバム閲覧', category: '販売記録', icon: '📸' },
+    'add_sales_photo': { name: '販売記録の写真追加', category: '販売記録', icon: '➕' },
+    'edit_sales_photo': { name: '販売記録の編集', category: '販売記録', icon: '✏️' },
+    'delete_sales_photo': { name: '販売記録の削除', category: '販売記録', icon: '🗑️' },
     // メッセージ
     'view_messages': { name: 'メッセージ確認', category: 'コミュニケーション', icon: '📩' },
     'send_broadcast': { name: '全員へ通知送信', category: 'コミュニケーション', icon: '📢' },
@@ -6779,6 +6790,7 @@ function init() {
     initTrendReportToggle(); // コンビニ3社 新商品ヒット予測レポートのトグルを初期化
     initNewProductToggle(); // 週次インテリジェンス（マクロ環境）のトグルを初期化
     initProductResearchToggle(); // 新規商品調査レポートのトグルを初期化
+    initSalesPhotoToggle(); // 販売記録アルバムのトグルを初期化
     // データ購読・描画・天気取得は認証確定後（onAuthStateChanged の承認済み分岐）に行う。
     // 認証前の購読はルールで拒否されるだけで、描画開始を遅らせる
     startNowLineTimer();
@@ -12298,4 +12310,565 @@ function getPushSettingsHtml() {
         inner = `<button class="btn btn-primary" onclick="enablePushNotifications()">🔔 プッシュ通知を有効化</button>`;
     }
     return `<div style="margin-top:24px;padding-top:20px;border-top:1px solid var(--border-color, #eee)"><p style="margin-bottom:12px;color:var(--text-secondary)">申請のプッシュ通知（店長のみ）</p>${inner}</div>`;
+}
+
+// ========================================
+// 販売記録アルバム（写真＋メモ）
+// ストコン等の販売データ画面や売場の写真を残し、翌年の同じ時期に見返すための機能。
+// - 見られるのは店長（AUTO_ADMIN_STAFF_IDS）と、店長が名簿に載せた人だけ。画面で隠すだけでなく
+//   firebase_rules.json の salesPhoto* でも守っている
+// - 一覧用の salesPhotoIndex（小さなサムネイル付き）と、本体画像の salesPhotoData を分けて持つ。
+//   一覧は軽く読み、本体は開いた1枚だけ読む
+// - 保存は1件ずつの個別書き込み。saveToFirebase（全件上書き）は使わない
+// - 翌年以降に見返すのが目的なので、古い記録の自動削除はしない
+// ========================================
+const SALES_PHOTO_KINDS = {
+    screen: { name: '販売データ画面', icon: '🖥️' },
+    floor: { name: '売場・陳列', icon: '🛒' }
+};
+const SALES_PHOTO_MAX_EDGE = 1600;   // 本体の長辺。画面を撮った写真の文字が拡大して読める大きさ
+const SALES_PHOTO_THUMB_EDGE = 240;  // 一覧用サムネイルの長辺
+const SALES_PHOTO_ID_PATTERN = /^sp-[A-Za-z0-9]+$/;
+
+let salesPhotoAccess = false;
+let salesPhotoIndex = [];
+let salesPhotoIndexLoaded = false;
+let salesPhotoFilter = { kind: 'all', tag: '' };
+
+function spEscape(str) {
+    return String(str == null ? '' : str).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// 'YYYY-MM-DD' を端末のタイムゾーンの日付として解釈する（new Date(文字列) は UTC 扱いでずれるため）
+function spParseDate(str) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str || '');
+    return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : null;
+}
+
+function spDateLabel(str) {
+    const d = spParseDate(str);
+    if (!d) return '';
+    const holiday = getJapaneseHoliday(d);
+    return `${d.getMonth() + 1}/${d.getDate()}(${'日月火水木金土'[d.getDay()]}${holiday ? '・祝' : ''})`;
+}
+
+// 保存されている画像は自前で作った JPEG の dataURL だけを表示対象にする
+function spSafeImage(src) {
+    return (typeof src === 'string' && src.startsWith('data:image/jpeg;base64,')) ? src : '';
+}
+
+function spParseTags(text) {
+    const tags = String(text || '').split(/[,、\s　]+/).map(t => t.trim().slice(0, 20)).filter(Boolean);
+    return [...new Set(tags)].slice(0, 10);
+}
+
+function isSalesPhotoManager() {
+    return AUTO_ADMIN_STAFF_IDS.includes(getCurrentStaffId() || '');
+}
+
+function applySalesPhotoAccess(ok) {
+    salesPhotoAccess = ok;
+    const section = document.getElementById('salesPhotoSection');
+    if (section) section.style.display = ok ? '' : 'none';
+}
+
+// ログイン確定後に呼ぶ。店長か、名簿（salesPhotoViewers）に載っている人にだけ欄を出す
+function initSalesPhotoAccess() {
+    if (!currentUser) { applySalesPhotoAccess(false); return Promise.resolve(false); }
+    if (isSalesPhotoManager()) { applySalesPhotoAccess(true); return Promise.resolve(true); }
+    const uid = currentUser.uid;
+    return database.ref('salesPhotoViewers/' + uid).once('value')
+        .then(snap => snap.val() === true)
+        .catch(() => false) // ルール未反映などで読めない時は「見られない」扱い
+        .then(ok => {
+            // 確認中にログアウト・別ユーザーへ切り替わっていたら反映しない
+            if (!currentUser || currentUser.uid !== uid) return false;
+            applySalesPhotoAccess(ok);
+            return ok;
+        });
+}
+
+// ログアウト時の後始末。次にログインした人へ前の人の写真一覧を残さない
+function resetSalesPhotos() {
+    applySalesPhotoAccess(false);
+    salesPhotoIndex = [];
+    salesPhotoIndexLoaded = false;
+    salesPhotoFilter = { kind: 'all', tag: '' };
+    const content = document.getElementById('salesPhotoContent');
+    const toggle = document.getElementById('salesPhotoToggle');
+    if (content) { content.innerHTML = ''; content.classList.add('collapsed'); }
+    if (toggle) { toggle.classList.add('collapsed'); toggle.textContent = '▼'; }
+    document.querySelectorAll('.sales-photo-modal-overlay').forEach(m => m.remove());
+}
+
+function initSalesPhotoToggle() {
+    const container = document.getElementById('salesPhotoSection');
+    if (!container) return;
+    const header = container.querySelector('.advisor-header');
+    const toggle = document.getElementById('salesPhotoToggle');
+    const content = document.getElementById('salesPhotoContent');
+    if (!header || !toggle || !content) return;
+    header.onclick = (e) => {
+        e.stopPropagation();
+        toggle.classList.toggle('collapsed');
+        content.classList.toggle('collapsed');
+        const opened = !content.classList.contains('collapsed');
+        toggle.textContent = opened ? '▲' : '▼';
+        // サムネイル付きの一覧はそれなりに重いので、この欄を開いた時に初めて取得する
+        if (opened) {
+            trackUsage('view_sales_photo');
+            refreshSalesPhotos();
+        }
+    };
+}
+
+function refreshSalesPhotos(force = false) {
+    if (!salesPhotoAccess) return Promise.resolve();
+    if (salesPhotoIndexLoaded && !force) { renderSalesPhotos(); return Promise.resolve(); }
+    renderSalesPhotos(); // 「読み込み中」を出す
+    return database.ref('salesPhotoIndex').once('value').then(snap => {
+        const data = snap.val() || {};
+        salesPhotoIndex = Object.values(data)
+            .filter(it => it && SALES_PHOTO_ID_PATTERN.test(it.id || '') && spParseDate(it.date));
+        salesPhotoIndexLoaded = true;
+        renderSalesPhotos();
+    }).catch(err => {
+        console.error('販売記録の取得に失敗:', err);
+        const c = document.getElementById('salesPhotoContent');
+        if (c) c.innerHTML = '<div class="no-reports-message">販売記録を読み込めませんでした。通信状態を確認して、開き直してください。</div>';
+    });
+}
+
+// 画像を縮小して JPEG の dataURL にする
+function compressImage(file, maxEdge, quality) {
+    return new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+            const scale = Math.min(1, maxEdge / Math.max(img.naturalWidth, img.naturalHeight));
+            const w = Math.max(1, Math.round(img.naturalWidth * scale));
+            const h = Math.max(1, Math.round(img.naturalHeight * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff'; // 透過画像が JPEG で黒くならないように
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            URL.revokeObjectURL(url);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = () => {
+            URL.revokeObjectURL(url);
+            reject(new Error('画像を読み込めませんでした'));
+        };
+        img.src = url;
+    });
+}
+
+// 基準日の N 年前にあたる「同じ週」（月曜〜日曜）を返す。
+// 同じ月日ではなく曜日が揃うよう、週の倍数だけ戻る（1年前 = 52週前 = 364日前）
+function getLastYearSameWeek(date, yearsBack = 1) {
+    const d = new Date(date);
+    d.setHours(0, 0, 0, 0);
+    d.setDate(d.getDate() - Math.round(365.2425 * yearsBack / 7) * 7);
+    const start = getWeekStart(d);
+    const end = new Date(start);
+    end.setDate(end.getDate() + 6);
+    return { start, end };
+}
+
+function setSalesPhotoFilter(key, value) {
+    salesPhotoFilter[key] = value;
+    renderSalesPhotos();
+}
+
+function spCardHtml(it, withYear) {
+    const kind = SALES_PHOTO_KINDS[it.kind] || SALES_PHOTO_KINDS.screen;
+    const thumb = spSafeImage(it.thumb);
+    const year = withYear ? `${it.date.slice(0, 4)}/` : '';
+    return `
+        <button type="button" class="sales-photo-card" onclick="openSalesPhotoDetail('${it.id}')">
+            ${thumb ? `<img src="${spEscape(thumb)}" alt="" loading="lazy">` : '<span class="sales-photo-noimg">画像なし</span>'}
+            <span class="sales-photo-card-meta">${kind.icon} ${year}${spDateLabel(it.date)}</span>
+            <span class="sales-photo-card-title">${spEscape(it.title)}</span>
+        </button>`;
+}
+
+function renderSalesPhotos() {
+    const c = document.getElementById('salesPhotoContent');
+    if (!c) return;
+    if (!salesPhotoAccess) { c.innerHTML = ''; return; }
+
+    const toolbar = `
+        <div class="sales-photo-toolbar">
+            <button type="button" class="btn btn-primary" onclick="openAddSalesPhotoModal()">＋ 写真を追加</button>
+            ${isSalesPhotoManager() ? '<button type="button" class="btn btn-secondary" onclick="openSalesPhotoViewersModal()">👥 見られる人を設定</button>' : ''}
+        </div>`;
+
+    if (!salesPhotoIndexLoaded) {
+        c.innerHTML = toolbar + '<div class="no-reports-message">読み込み中...</div>';
+        return;
+    }
+    if (salesPhotoIndex.length === 0) {
+        c.innerHTML = toolbar + '<div class="no-reports-message">まだ記録がありません。販売データの画面や売場を撮って残しておくと、来年の同じ時期にここへ出てきます。</div>';
+        return;
+    }
+
+    const allTags = [...new Set(salesPhotoIndex.flatMap(it => Array.isArray(it.tags) ? it.tags : []))]
+        .sort((a, b) => a.localeCompare(b, 'ja'));
+    if (salesPhotoFilter.tag && !allTags.includes(salesPhotoFilter.tag)) salesPhotoFilter.tag = '';
+
+    const items = salesPhotoIndex
+        .filter(it => salesPhotoFilter.kind === 'all' || it.kind === salesPhotoFilter.kind)
+        .filter(it => !salesPhotoFilter.tag || (Array.isArray(it.tags) && it.tags.includes(salesPhotoFilter.tag)))
+        .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt)));
+
+    const kindChip = (value, label) =>
+        `<button type="button" class="sales-photo-chip ${salesPhotoFilter.kind === value ? 'active' : ''}" onclick="setSalesPhotoFilter('kind', '${value}')">${label}</button>`;
+    const filters = `
+        <div class="sales-photo-filters">
+            ${kindChip('all', 'すべて')}
+            ${Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => kindChip(k, `${v.icon} ${v.name}`)).join('')}
+            ${allTags.length ? `
+                <select class="sales-photo-tag-select" onchange="setSalesPhotoFilter('tag', this.value)">
+                    <option value="">タグ: すべて</option>
+                    ${allTags.map(t => `<option value="${spEscape(t)}" ${salesPhotoFilter.tag === t ? 'selected' : ''}>${spEscape(t)}</option>`).join('')}
+                </select>` : ''}
+        </div>`;
+
+    // 「去年の今ごろ」: 前年同週とその前後1週。2年前以降は記録がある年だけ出す
+    const shortDate = d => `${d.getMonth() + 1}/${d.getDate()}`;
+    let lookback = '';
+    for (let n = 1; n <= 5; n++) {
+        const { start, end } = getLastYearSameWeek(new Date(), n);
+        const from = new Date(start);
+        from.setDate(from.getDate() - 7);
+        const to = new Date(end);
+        to.setDate(to.getDate() + 7);
+        const fromStr = formatDate(from);
+        const toStr = formatDate(to);
+        const hits = items.filter(it => it.date >= fromStr && it.date <= toStr);
+        if (n > 1 && hits.length === 0) continue;
+        lookback += `
+            <div class="sales-photo-lookback">
+                <h4 class="sales-photo-heading">⏪ ${n === 1 ? '去年' : n + '年前'}の今ごろ <span>${from.getFullYear()}年 ${shortDate(from)}〜${shortDate(to)}</span></h4>
+                ${hits.length
+                    ? `<div class="sales-photo-grid">${hits.map(it => spCardHtml(it, false)).join('')}</div>`
+                    : '<div class="sales-photo-empty">この時期の記録はまだありません。今年残した記録が、来年ここに出ます。</div>'}
+            </div>`;
+    }
+
+    const byMonth = new Map();
+    items.forEach(it => {
+        const key = it.date.slice(0, 7);
+        if (!byMonth.has(key)) byMonth.set(key, []);
+        byMonth.get(key).push(it);
+    });
+    const months = [...byMonth.entries()].map(([key, list]) => `
+        <h4 class="sales-photo-heading">${Number(key.slice(0, 4))}年${Number(key.slice(5, 7))}月 <span>${list.length}件</span></h4>
+        <div class="sales-photo-grid">${list.map(it => spCardHtml(it, false)).join('')}</div>`).join('');
+
+    c.innerHTML = toolbar + filters + lookback
+        + (items.length ? months : '<div class="no-reports-message">条件に合う記録がありません。</div>');
+}
+
+// 種類・日付・タイトル・タグ・メモの入力欄（追加と編集で共通）
+function spFieldsHtml(it) {
+    const kind = (it && SALES_PHOTO_KINDS[it.kind]) ? it.kind : 'screen';
+    const tags = (it && Array.isArray(it.tags)) ? it.tags.join(' ') : '';
+    return `
+        <div class="form-group">
+            <label>種類 <span class="required">*</span></label>
+            <div class="sales-photo-kind-radios">
+                ${Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => `
+                    <label class="category-checkbox-label">
+                        <input type="radio" name="kind" value="${k}" ${kind === k ? 'checked' : ''}>
+                        <span>${v.icon} ${v.name}</span>
+                    </label>`).join('')}
+            </div>
+        </div>
+        <div class="form-group">
+            <label>いつのデータか <span class="required">*</span></label>
+            <input type="date" name="date" value="${spEscape(it ? it.date : formatDate(new Date()))}" required>
+        </div>
+        <div class="form-group">
+            <label>タイトル <span class="required">*</span></label>
+            <input type="text" name="title" maxlength="60" value="${spEscape(it ? it.title : '')}" placeholder="例: クリスマスケーキ 販売実績" required>
+        </div>
+        <div class="form-group">
+            <label>タグ（空白か読点で区切る）</label>
+            <input type="text" name="tags" value="${spEscape(tags)}" placeholder="例: クリスマス ケーキ 予約">
+        </div>
+        <div class="form-group">
+            <label>メモ（来年の自分へ）</label>
+            <textarea name="memo" rows="4" maxlength="2000" placeholder="例: 24日は15時で完売。来年は4号を+10、天気は雨だった">${spEscape(it ? it.memo : '')}</textarea>
+        </div>`;
+}
+
+function spReadFields(form) {
+    const fd = new FormData(form);
+    return {
+        date: String(fd.get('date') || ''),
+        kind: SALES_PHOTO_KINDS[fd.get('kind')] ? String(fd.get('kind')) : 'screen',
+        title: String(fd.get('title') || '').trim().slice(0, 60),
+        tags: spParseTags(fd.get('tags')),
+        memo: String(fd.get('memo') || '').trim().slice(0, 2000)
+    };
+}
+
+function spOpenModal(innerHtml) {
+    const modal = document.createElement('div');
+    modal.className = 'modal-overlay category-modal-overlay sales-photo-modal-overlay active';
+    modal.innerHTML = innerHtml;
+    // 入力途中の内容を誤タップで失わないよう、背景タップでは閉じない
+    document.body.appendChild(modal);
+    return modal;
+}
+
+function openAddSalesPhotoModal() {
+    if (!salesPhotoAccess) return;
+    spOpenModal(`
+        <div class="modal category-modal" style="max-width: 600px;">
+            <div class="modal-header">
+                <h2 class="modal-title">📸 販売記録を追加</h2>
+                <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">×</button>
+            </div>
+            <form class="modal-body" onsubmit="submitSalesPhoto(event, this)">
+                <div class="form-group">
+                    <label>写真 <span class="required">*</span></label>
+                    <div class="sales-photo-pick">
+                        <button type="button" class="btn btn-primary" onclick="this.closest('form').querySelector('[name=cameraFile]').click()">📷 撮影する</button>
+                        <button type="button" class="btn btn-secondary" onclick="this.closest('form').querySelector('[name=libraryFile]').click()">🖼️ 写真から選ぶ</button>
+                    </div>
+                    <input type="file" name="cameraFile" accept="image/*" capture="environment" hidden onchange="handleSalesPhotoPick(this)">
+                    <input type="file" name="libraryFile" accept="image/*" hidden onchange="handleSalesPhotoPick(this)">
+                    <div class="sales-photo-preview"></div>
+                </div>
+                ${spFieldsHtml(null)}
+                <div class="modal-actions">
+                    <button type="button" class="btn btn-secondary" onclick="this.closest('.modal-overlay').remove()">キャンセル</button>
+                    <button type="submit" class="btn btn-primary">保存</button>
+                </div>
+            </form>
+        </div>`);
+}
+
+function handleSalesPhotoPick(input) {
+    const file = input.files && input.files[0];
+    input.value = ''; // 同じ写真を選び直しても change が発火するように
+    if (!file) return;
+    if (!file.type.startsWith('image/')) {
+        showToast('画像ファイルを選んでください。', 'error');
+        return;
+    }
+    const form = input.closest('form');
+    form._salesPhotoFile = file;
+    const preview = form.querySelector('.sales-photo-preview');
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => URL.revokeObjectURL(url);
+    img.onerror = () => {
+        URL.revokeObjectURL(url);
+        form._salesPhotoFile = null;
+        preview.textContent = '';
+        showToast('この画像は読み込めませんでした。別の写真でお試しください。', 'error');
+    };
+    img.src = url;
+    preview.textContent = '';
+    preview.appendChild(img);
+}
+
+async function submitSalesPhoto(event, form) {
+    event.preventDefault();
+    if (form.dataset.saving) return;
+    const file = form._salesPhotoFile;
+    if (!file) {
+        showToast('写真を撮影するか、選んでください。', 'error');
+        return;
+    }
+    const fields = spReadFields(form);
+    if (!spParseDate(fields.date) || !fields.title) {
+        showToast('日付とタイトルを入力してください。', 'error');
+        return;
+    }
+
+    const btn = form.querySelector('[type=submit]');
+    form.dataset.saving = '1';
+    btn.disabled = true;
+    btn.textContent = '保存中...';
+
+    const id = 'sp-' + Date.now() + Math.random().toString(36).slice(2, 6);
+    let dataWritten = false;
+    try {
+        let image = await compressImage(file, SALES_PHOTO_MAX_EDGE, 0.8);
+        // 細かい模様の多い写真は大きくなりやすいので、その時だけ品質を落として撮り直す
+        if (image.length > 1400000) image = await compressImage(file, SALES_PHOTO_MAX_EDGE, 0.6);
+        const thumb = await compressImage(file, SALES_PHOTO_THUMB_EDGE, 0.6);
+        const item = {
+            id,
+            ...fields,
+            thumb,
+            createdBy: (currentUserData && (currentUserData.displayName || currentUserData.staffId)) || '',
+            createdAt: new Date().toISOString()
+        };
+        // 本体 → 一覧の順に書く（一覧にあるのに本体が無い、という状態を作らないため）
+        await database.ref('salesPhotoData/' + id).set({ image });
+        dataWritten = true;
+        await database.ref('salesPhotoIndex/' + id).set(item);
+
+        salesPhotoIndex.push(item);
+        trackUsage('add_sales_photo', fields.title);
+        form.closest('.modal-overlay').remove();
+        renderSalesPhotos();
+        showToast(`保存しました（約${Math.round(image.length / 1024)}KB）`);
+    } catch (err) {
+        console.error('販売記録の保存に失敗:', err);
+        // 一覧に載らなかった本体画像を残さない（失敗しても害は容量だけなので結果は問わない）
+        if (dataWritten) database.ref('salesPhotoData/' + id).remove().catch(() => {});
+        showToast('保存に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
+        delete form.dataset.saving;
+        btn.disabled = false;
+        btn.textContent = '保存';
+    }
+}
+
+function openSalesPhotoDetail(id) {
+    const it = salesPhotoIndex.find(x => x.id === id);
+    if (!it || !salesPhotoAccess) return;
+    const modal = spOpenModal(`
+        <div class="modal category-modal" style="max-width: 720px;">
+            <div class="modal-header">
+                <h2 class="modal-title">📸 ${spEscape(it.title)}</h2>
+                <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">×</button>
+            </div>
+            <form class="modal-body" onsubmit="submitSalesPhotoEdit(event, this, '${it.id}')">
+                <div class="sales-photo-viewer" onclick="this.classList.toggle('zoomed')">
+                    <div class="no-reports-message">写真を読み込み中...</div>
+                </div>
+                <p class="sales-photo-hint">写真をタップすると拡大・縮小できます</p>
+                ${spFieldsHtml(it)}
+                <p class="sales-photo-hint">登録: ${spEscape(it.createdBy || '不明')}${it.createdAt ? ' ・ ' + spEscape(formatDateTime(it.createdAt)) : ''}</p>
+                <div class="modal-actions">
+                    <button type="button" class="btn btn-danger" onclick="deleteSalesPhoto('${it.id}', this)">削除</button>
+                    <button type="button" class="btn btn-secondary" onclick="this.closest('.modal-overlay').remove()">閉じる</button>
+                    <button type="submit" class="btn btn-primary">変更を保存</button>
+                </div>
+            </form>
+        </div>`);
+
+    const viewer = modal.querySelector('.sales-photo-viewer');
+    database.ref('salesPhotoData/' + id + '/image').once('value').then(snap => {
+        if (!modal.isConnected) return;
+        const src = spSafeImage(snap.val());
+        viewer.textContent = '';
+        if (!src) {
+            viewer.innerHTML = '<div class="no-reports-message">写真が見つかりませんでした。</div>';
+            return;
+        }
+        const img = new Image();
+        img.alt = it.title || '';
+        img.src = src;
+        viewer.appendChild(img);
+    }).catch(err => {
+        console.error('販売記録の写真取得に失敗:', err);
+        if (modal.isConnected) viewer.innerHTML = '<div class="no-reports-message">写真を読み込めませんでした。通信状態を確認してください。</div>';
+    });
+}
+
+function submitSalesPhotoEdit(event, form, id) {
+    event.preventDefault();
+    const it = salesPhotoIndex.find(x => x.id === id);
+    if (!it) return;
+    const fields = spReadFields(form);
+    if (!spParseDate(fields.date) || !fields.title) {
+        showToast('日付とタイトルを入力してください。', 'error');
+        return;
+    }
+    const changes = { ...fields, updatedAt: new Date().toISOString() };
+    database.ref('salesPhotoIndex/' + id).update(changes).then(() => {
+        Object.assign(it, changes);
+        trackUsage('edit_sales_photo', fields.title);
+        form.closest('.modal-overlay').remove();
+        renderSalesPhotos();
+        showToast('変更を保存しました');
+    }).catch(err => {
+        console.error('販売記録の更新に失敗:', err);
+        showToast('保存に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
+    });
+}
+
+function deleteSalesPhoto(id, button) {
+    const it = salesPhotoIndex.find(x => x.id === id);
+    if (!it) return;
+    if (!confirm(`「${it.title}」を削除しますか？\n写真も消え、元に戻せません。`)) return;
+    // 一覧 → 本体の順に消す（途中で失敗しても、一覧に出るのに開けない状態にはしない）
+    database.ref('salesPhotoIndex/' + id).remove()
+        .then(() => database.ref('salesPhotoData/' + id).remove())
+        .then(() => {
+            salesPhotoIndex = salesPhotoIndex.filter(x => x.id !== id);
+            trackUsage('delete_sales_photo', it.title);
+            button.closest('.modal-overlay').remove();
+            renderSalesPhotos();
+            showToast('削除しました');
+        }).catch(err => {
+            console.error('販売記録の削除に失敗:', err);
+            showToast('削除に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
+            refreshSalesPhotos(true);
+        });
+}
+
+// 店長専用: 販売記録アルバムを見られる人（発注担当者）を選ぶ
+function openSalesPhotoViewersModal() {
+    if (!isSalesPhotoManager()) return;
+    Promise.all([
+        database.ref('users').once('value'),
+        database.ref('salesPhotoViewers').once('value')
+    ]).then(([usersSnap, viewersSnap]) => {
+        const viewers = viewersSnap.val() || {};
+        const users = Object.entries(usersSnap.val() || {})
+            .filter(([uid, u]) => u && /^[A-Za-z0-9_-]+$/.test(uid) && uid !== currentUser.uid && (u.status || 'approved') === 'approved')
+            .map(([uid, u]) => ({ uid, name: u.displayName || u.employeeName || '', staffId: String(u.staffId || '') }))
+            .sort((a, b) => a.staffId.localeCompare(b.staffId, 'ja', { numeric: true }));
+        spOpenModal(`
+            <div class="modal category-modal" style="max-width: 480px;">
+                <div class="modal-header">
+                    <h2 class="modal-title">👥 販売記録を見られる人</h2>
+                    <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">×</button>
+                </div>
+                <form class="modal-body" onsubmit="submitSalesPhotoViewers(event, this)">
+                    <p class="sales-photo-hint">チェックを付けた人だけが、販売記録アルバムを見たり写真を追加したりできます。店長は常に見られます。</p>
+                    <div class="sales-photo-viewer-list">
+                        ${users.length ? users.map(u => `
+                            <label class="category-checkbox-label">
+                                <input type="checkbox" name="viewer" value="${spEscape(u.uid)}" ${viewers[u.uid] === true ? 'checked' : ''}>
+                                <span>${spEscape(u.staffId)} ${spEscape(u.name)}</span>
+                            </label>`).join('') : '<div class="no-reports-message">承認済みのスタッフがいません。</div>'}
+                    </div>
+                    <div class="modal-actions">
+                        <button type="button" class="btn btn-secondary" onclick="this.closest('.modal-overlay').remove()">キャンセル</button>
+                        <button type="submit" class="btn btn-primary">保存</button>
+                    </div>
+                </form>
+            </div>`);
+    }).catch(err => {
+        console.error('閲覧者名簿の取得に失敗:', err);
+        showToast('名簿を読み込めませんでした。通信状態を確認してください。', 'error');
+    });
+}
+
+function submitSalesPhotoViewers(event, form) {
+    event.preventDefault();
+    const viewers = {};
+    new FormData(form).getAll('viewer').forEach(uid => {
+        if (/^[A-Za-z0-9_-]+$/.test(uid)) viewers[uid] = true;
+    });
+    // 名簿を書けるのは店長だけ（ルールで制限）なので、ここは丸ごと置き換えてよい
+    database.ref('salesPhotoViewers').set(viewers).then(() => {
+        form.closest('.modal-overlay').remove();
+        showToast(`見られる人を${Object.keys(viewers).length}人に設定しました`);
+    }).catch(err => {
+        console.error('閲覧者名簿の保存に失敗:', err);
+        showToast('保存に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
+    });
 }
