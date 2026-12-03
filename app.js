@@ -12317,18 +12317,23 @@ function getPushSettingsHtml() {
 // ストコン等の販売データ画面や売場の写真を残し、翌年の同じ時期に見返すための機能。
 // - 見られるのは店長（AUTO_ADMIN_STAFF_IDS）と、店長が名簿に載せた人だけ。画面で隠すだけでなく
 //   firebase_rules.json の salesPhoto* でも守っている
+// - 1件の記録に写真を複数枚入れられる（売場の写真と販売データの写真を対にして残すため）。
+//   種類（販売データ画面／売場・陳列）は写真ごとに持つ
 // - 一覧用の salesPhotoIndex（小さなサムネイル付き）と、本体画像の salesPhotoData を分けて持つ。
 //   一覧は軽く読み、本体は開いた1枚だけ読む
 // - 保存は1件ずつの個別書き込み。saveToFirebase（全件上書き）は使わない
 // - 翌年以降に見返すのが目的なので、古い記録の自動削除はしない
 // ========================================
 const SALES_PHOTO_KINDS = {
-    screen: { name: '販売データ画面', icon: '🖥️' },
-    floor: { name: '売場・陳列', icon: '🛒' }
+    // 並び順がそのまま画面の並び順になる（売場 → その結果の数字、の順で見せる）
+    floor: { name: '売場・陳列', icon: '🛒' },
+    screen: { name: '販売データ画面', icon: '🖥️' }
 };
 const SALES_PHOTO_MAX_EDGE = 1600;   // 本体の長辺。画面を撮った写真の文字が拡大して読める大きさ
 const SALES_PHOTO_THUMB_EDGE = 240;  // 一覧用サムネイルの長辺
 const SALES_PHOTO_ID_PATTERN = /^sp-[A-Za-z0-9]+$/;
+const SALES_PHOTO_PID_PATTERN = /^[A-Za-z0-9]+$/;
+const SALES_PHOTO_MAX_PER_RECORD = 10; // 1件の記録に入れられる写真の枚数
 
 let salesPhotoAccess = false;
 let salesPhotoIndex = [];
@@ -12508,14 +12513,48 @@ function setSalesPhotoFilter(key, value) {
     renderSalesPhotos();
 }
 
-function spCardHtml(it, withYear) {
-    const kind = SALES_PHOTO_KINDS[it.kind] || SALES_PHOTO_KINDS.screen;
-    const thumb = spSafeImage(it.thumb);
-    const year = withYear ? `${it.date.slice(0, 4)}/` : '';
+// 1件の記録に入っている写真を、追加順の配列で返す。
+// 1件1枚だった頃の記録（photos を持たず thumb / kind を記録に直接持つ）も同じ形に揃える。
+// その頃の本体画像は salesPhotoData/{id}/image にあるので legacy で見分ける
+function spPhotos(it) {
+    const kindOf = k => (SALES_PHOTO_KINDS[k] ? k : 'screen');
+    if (it && it.photos && typeof it.photos === 'object') {
+        return Object.entries(it.photos)
+            .filter(([pid, p]) => p && SALES_PHOTO_PID_PATTERN.test(pid))
+            .map(([pid, p]) => ({ pid, kind: kindOf(p.kind), thumb: p.thumb, order: Number(p.order) || 0, legacy: p.legacy === true }))
+            .sort((a, b) => a.order - b.order);
+    }
+    if (it && it.thumb) return [{ pid: 'main', kind: kindOf(it.kind), thumb: it.thumb, order: 0, legacy: true }];
+    return [];
+}
+
+function spImagePath(id, photo) {
+    return photo.legacy ? `salesPhotoData/${id}/image` : `salesPhotoData/${id}/images/${photo.pid}`;
+}
+
+function spNewPid() {
+    return 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+// 本体用に縮小する。細かい模様の多い写真は大きくなりやすいので、その時だけ品質を落とす
+async function spCompressFull(file) {
+    const image = await compressImage(file, SALES_PHOTO_MAX_EDGE, 0.8);
+    return image.length > 1400000 ? compressImage(file, SALES_PHOTO_MAX_EDGE, 0.6) : image;
+}
+
+function spCardHtml(it) {
+    const photos = spPhotos(it);
+    const thumb = spSafeImage(photos[0] && photos[0].thumb);
+    const icons = Object.entries(SALES_PHOTO_KINDS)
+        .filter(([k]) => photos.some(p => p.kind === k))
+        .map(([, v]) => v.icon).join('');
     return `
         <button type="button" class="sales-photo-card" onclick="openSalesPhotoDetail('${it.id}')">
-            ${thumb ? `<img src="${spEscape(thumb)}" alt="" loading="lazy">` : '<span class="sales-photo-noimg">画像なし</span>'}
-            <span class="sales-photo-card-meta">${kind.icon} ${year}${spDateLabel(it.date)}</span>
+            <span class="sales-photo-card-thumb">
+                ${thumb ? `<img src="${spEscape(thumb)}" alt="" loading="lazy">` : '<span class="sales-photo-noimg">画像なし</span>'}
+                ${photos.length > 1 ? `<span class="sales-photo-count">${photos.length}枚</span>` : ''}
+            </span>
+            <span class="sales-photo-card-meta">${icons} ${spDateLabel(it.date)}</span>
             <span class="sales-photo-card-title">${spEscape(it.title)}</span>
         </button>`;
 }
@@ -12527,7 +12566,7 @@ function renderSalesPhotos() {
 
     const toolbar = `
         <div class="sales-photo-toolbar">
-            <button type="button" class="btn btn-primary" onclick="openAddSalesPhotoModal()">＋ 写真を追加</button>
+            <button type="button" class="btn btn-primary" onclick="openAddSalesPhotoModal()">＋ 記録を追加</button>
             ${isSalesPhotoManager() ? '<button type="button" class="btn btn-secondary" onclick="openSalesPhotoViewersModal()">👥 見られる人を設定</button>' : ''}
         </div>`;
 
@@ -12536,7 +12575,7 @@ function renderSalesPhotos() {
         return;
     }
     if (salesPhotoIndex.length === 0) {
-        c.innerHTML = toolbar + '<div class="no-reports-message">まだ記録がありません。販売データの画面や売場を撮って残しておくと、来年の同じ時期にここへ出てきます。</div>';
+        c.innerHTML = toolbar + '<div class="no-reports-message">まだ記録がありません。売場と販売データの写真を1件にまとめて残しておくと、来年の同じ時期にここへ出てきます。</div>';
         return;
     }
 
@@ -12545,7 +12584,7 @@ function renderSalesPhotos() {
     if (salesPhotoFilter.tag && !allTags.includes(salesPhotoFilter.tag)) salesPhotoFilter.tag = '';
 
     const items = salesPhotoIndex
-        .filter(it => salesPhotoFilter.kind === 'all' || it.kind === salesPhotoFilter.kind)
+        .filter(it => salesPhotoFilter.kind === 'all' || spPhotos(it).some(p => p.kind === salesPhotoFilter.kind))
         .filter(it => !salesPhotoFilter.tag || (Array.isArray(it.tags) && it.tags.includes(salesPhotoFilter.tag)))
         .sort((a, b) => b.date.localeCompare(a.date) || String(b.createdAt).localeCompare(String(a.createdAt)));
 
@@ -12554,7 +12593,7 @@ function renderSalesPhotos() {
     const filters = `
         <div class="sales-photo-filters">
             ${kindChip('all', 'すべて')}
-            ${Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => kindChip(k, `${v.icon} ${v.name}`)).join('')}
+            ${Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => kindChip(k, `${v.icon} ${v.name}あり`)).join('')}
             ${allTags.length ? `
                 <select class="sales-photo-tag-select" onchange="setSalesPhotoFilter('tag', this.value)">
                     <option value="">タグ: すべて</option>
@@ -12579,7 +12618,7 @@ function renderSalesPhotos() {
             <div class="sales-photo-lookback">
                 <h4 class="sales-photo-heading">⏪ ${n === 1 ? '去年' : n + '年前'}の今ごろ <span>${from.getFullYear()}年 ${shortDate(from)}〜${shortDate(to)}</span></h4>
                 ${hits.length
-                    ? `<div class="sales-photo-grid">${hits.map(it => spCardHtml(it, false)).join('')}</div>`
+                    ? `<div class="sales-photo-grid">${hits.map(spCardHtml).join('')}</div>`
                     : '<div class="sales-photo-empty">この時期の記録はまだありません。今年残した記録が、来年ここに出ます。</div>'}
             </div>`;
     }
@@ -12592,34 +12631,23 @@ function renderSalesPhotos() {
     });
     const months = [...byMonth.entries()].map(([key, list]) => `
         <h4 class="sales-photo-heading">${Number(key.slice(0, 4))}年${Number(key.slice(5, 7))}月 <span>${list.length}件</span></h4>
-        <div class="sales-photo-grid">${list.map(it => spCardHtml(it, false)).join('')}</div>`).join('');
+        <div class="sales-photo-grid">${list.map(spCardHtml).join('')}</div>`).join('');
 
     c.innerHTML = toolbar + filters + lookback
         + (items.length ? months : '<div class="no-reports-message">条件に合う記録がありません。</div>');
 }
 
-// 種類・日付・タイトル・タグ・メモの入力欄（追加と編集で共通）
+// 日付・タイトル・タグ・メモの入力欄（追加と編集で共通）。種類は写真ごとに持つのでここには無い
 function spFieldsHtml(it) {
-    const kind = (it && SALES_PHOTO_KINDS[it.kind]) ? it.kind : 'screen';
     const tags = (it && Array.isArray(it.tags)) ? it.tags.join(' ') : '';
     return `
-        <div class="form-group">
-            <label>種類 <span class="required">*</span></label>
-            <div class="sales-photo-kind-radios">
-                ${Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => `
-                    <label class="category-checkbox-label">
-                        <input type="radio" name="kind" value="${k}" ${kind === k ? 'checked' : ''}>
-                        <span>${v.icon} ${v.name}</span>
-                    </label>`).join('')}
-            </div>
-        </div>
         <div class="form-group">
             <label>いつのデータか <span class="required">*</span></label>
             <input type="date" name="date" value="${spEscape(it ? it.date : formatDate(new Date()))}" required>
         </div>
         <div class="form-group">
             <label>タイトル <span class="required">*</span></label>
-            <input type="text" name="title" maxlength="60" value="${spEscape(it ? it.title : '')}" placeholder="例: クリスマスケーキ 販売実績" required>
+            <input type="text" name="title" maxlength="60" value="${spEscape(it ? it.title : '')}" placeholder="例: クリスマスケーキ 12/24" required>
         </div>
         <div class="form-group">
             <label>タグ（空白か読点で区切る）</label>
@@ -12635,7 +12663,6 @@ function spReadFields(form) {
     const fd = new FormData(form);
     return {
         date: String(fd.get('date') || ''),
-        kind: SALES_PHOTO_KINDS[fd.get('kind')] ? String(fd.get('kind')) : 'screen',
         title: String(fd.get('title') || '').trim().slice(0, 60),
         tags: spParseTags(fd.get('tags')),
         memo: String(fd.get('memo') || '').trim().slice(0, 2000)
@@ -12651,6 +12678,72 @@ function spOpenModal(innerHtml) {
     return modal;
 }
 
+// 写真を足すボタン（追加と詳細で共通）。種類ごとに「撮影」「選ぶ」を並べ、押した行の種類で写真が入る
+function spPickerHtml() {
+    return `
+        <div class="sales-photo-pick">
+            ${Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => `
+                <div class="sales-photo-pick-row">
+                    <span class="sales-photo-pick-label">${v.icon} ${v.name}</span>
+                    <button type="button" class="btn btn-primary" onclick="spPick(this, '${k}', 'cameraFile')">📷 撮影</button>
+                    <button type="button" class="btn btn-secondary" onclick="spPick(this, '${k}', 'libraryFile')">🖼️ 選ぶ</button>
+                </div>`).join('')}
+        </div>
+        <input type="file" name="cameraFile" accept="image/*" capture="environment" hidden onchange="spHandlePick(this)">
+        <input type="file" name="libraryFile" accept="image/*" multiple hidden onchange="spHandlePick(this)">
+        <p class="sales-photo-hint sales-photo-status"></p>`;
+}
+
+function spPick(button, kind, inputName) {
+    const form = button.closest('form');
+    if (form.dataset.busy) return;
+    form._pickKind = kind;
+    form.querySelector(`[name=${inputName}]`).click();
+}
+
+async function spHandlePick(input) {
+    const files = Array.from(input.files || []);
+    input.value = ''; // 同じ写真を選び直しても change が発火するように
+    if (!files.length) return;
+    const form = input.closest('form');
+    const kind = SALES_PHOTO_KINDS[form._pickKind] ? form._pickKind : 'screen';
+    // 詳細画面ではその場で記録へ足す。追加画面では「保存」まで手元に溜める
+    if (form.dataset.mode === 'detail') return spAddPhotosToRecord(form, files, kind);
+
+    form._pending = form._pending || [];
+    for (const file of files) {
+        if (form._pending.length >= SALES_PHOTO_MAX_PER_RECORD) {
+            showToast(`1件に入れられる写真は${SALES_PHOTO_MAX_PER_RECORD}枚までです。`, 'error');
+            break;
+        }
+        try {
+            const thumb = await compressImage(file, SALES_PHOTO_THUMB_EDGE, 0.6);
+            form._pending.push({ file, kind, thumb });
+        } catch (err) {
+            showToast('読み込めない画像がありました。別の写真でお試しください。', 'error');
+        }
+    }
+    spRenderPending(form);
+}
+
+function spRenderPending(form) {
+    const box = form.querySelector('.sales-photo-pending');
+    const pending = form._pending || [];
+    box.innerHTML = pending.map((p, i) => `
+        <div class="sales-photo-tile">
+            <img src="${spEscape(p.thumb)}" alt="">
+            <span class="sales-photo-tile-kind">${SALES_PHOTO_KINDS[p.kind].icon} ${SALES_PHOTO_KINDS[p.kind].name}</span>
+            <button type="button" class="sales-photo-tile-remove" title="この写真を外す" onclick="spRemovePending(this, ${i})">×</button>
+        </div>`).join('');
+}
+
+function spRemovePending(button, index) {
+    const form = button.closest('form');
+    if (form.dataset.busy) return;
+    form._pending.splice(index, 1);
+    spRenderPending(form);
+}
+
 function openAddSalesPhotoModal() {
     if (!salesPhotoAccess) return;
     spOpenModal(`
@@ -12659,16 +12752,12 @@ function openAddSalesPhotoModal() {
                 <h2 class="modal-title">📸 販売記録を追加</h2>
                 <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">×</button>
             </div>
-            <form class="modal-body" onsubmit="submitSalesPhoto(event, this)">
+            <form class="modal-body" data-mode="add" onsubmit="submitSalesPhoto(event, this)">
                 <div class="form-group">
                     <label>写真 <span class="required">*</span></label>
-                    <div class="sales-photo-pick">
-                        <button type="button" class="btn btn-primary" onclick="this.closest('form').querySelector('[name=cameraFile]').click()">📷 撮影する</button>
-                        <button type="button" class="btn btn-secondary" onclick="this.closest('form').querySelector('[name=libraryFile]').click()">🖼️ 写真から選ぶ</button>
-                    </div>
-                    <input type="file" name="cameraFile" accept="image/*" capture="environment" hidden onchange="handleSalesPhotoPick(this)">
-                    <input type="file" name="libraryFile" accept="image/*" hidden onchange="handleSalesPhotoPick(this)">
-                    <div class="sales-photo-preview"></div>
+                    <p class="sales-photo-hint">売場の写真と販売データの写真を、1件にまとめて入れられます（${SALES_PHOTO_MAX_PER_RECORD}枚まで）。</p>
+                    <div class="sales-photo-pending"></div>
+                    ${spPickerHtml()}
                 </div>
                 ${spFieldsHtml(null)}
                 <div class="modal-actions">
@@ -12679,36 +12768,11 @@ function openAddSalesPhotoModal() {
         </div>`);
 }
 
-function handleSalesPhotoPick(input) {
-    const file = input.files && input.files[0];
-    input.value = ''; // 同じ写真を選び直しても change が発火するように
-    if (!file) return;
-    if (!file.type.startsWith('image/')) {
-        showToast('画像ファイルを選んでください。', 'error');
-        return;
-    }
-    const form = input.closest('form');
-    form._salesPhotoFile = file;
-    const preview = form.querySelector('.sales-photo-preview');
-    const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = () => URL.revokeObjectURL(url);
-    img.onerror = () => {
-        URL.revokeObjectURL(url);
-        form._salesPhotoFile = null;
-        preview.textContent = '';
-        showToast('この画像は読み込めませんでした。別の写真でお試しください。', 'error');
-    };
-    img.src = url;
-    preview.textContent = '';
-    preview.appendChild(img);
-}
-
 async function submitSalesPhoto(event, form) {
     event.preventDefault();
-    if (form.dataset.saving) return;
-    const file = form._salesPhotoFile;
-    if (!file) {
+    if (form.dataset.busy) return;
+    const pending = form._pending || [];
+    if (!pending.length) {
         showToast('写真を撮影するか、選んでください。', 'error');
         return;
     }
@@ -12719,40 +12783,44 @@ async function submitSalesPhoto(event, form) {
     }
 
     const btn = form.querySelector('[type=submit]');
-    form.dataset.saving = '1';
+    form.dataset.busy = '1';
     btn.disabled = true;
-    btn.textContent = '保存中...';
 
     const id = 'sp-' + Date.now() + Math.random().toString(36).slice(2, 6);
     let dataWritten = false;
     try {
-        let image = await compressImage(file, SALES_PHOTO_MAX_EDGE, 0.8);
-        // 細かい模様の多い写真は大きくなりやすいので、その時だけ品質を落として撮り直す
-        if (image.length > 1400000) image = await compressImage(file, SALES_PHOTO_MAX_EDGE, 0.6);
-        const thumb = await compressImage(file, SALES_PHOTO_THUMB_EDGE, 0.6);
+        // 本体 → 一覧の順に書く（一覧にあるのに本体が無い、という状態を作らないため）
+        const photos = {};
+        let totalBytes = 0;
+        for (let i = 0; i < pending.length; i++) {
+            btn.textContent = `保存中... (${i + 1}/${pending.length})`;
+            const pid = spNewPid();
+            const image = await spCompressFull(pending[i].file);
+            await database.ref(`salesPhotoData/${id}/images/${pid}`).set(image);
+            dataWritten = true;
+            totalBytes += image.length;
+            photos[pid] = { kind: pending[i].kind, thumb: pending[i].thumb, order: i };
+        }
         const item = {
             id,
             ...fields,
-            thumb,
+            photos,
             createdBy: (currentUserData && (currentUserData.displayName || currentUserData.staffId)) || '',
             createdAt: new Date().toISOString()
         };
-        // 本体 → 一覧の順に書く（一覧にあるのに本体が無い、という状態を作らないため）
-        await database.ref('salesPhotoData/' + id).set({ image });
-        dataWritten = true;
         await database.ref('salesPhotoIndex/' + id).set(item);
 
         salesPhotoIndex.push(item);
         trackUsage('add_sales_photo', fields.title);
         form.closest('.modal-overlay').remove();
         renderSalesPhotos();
-        showToast(`保存しました（約${Math.round(image.length / 1024)}KB）`);
+        showToast(`保存しました（${pending.length}枚・約${Math.round(totalBytes / 1024)}KB）`);
     } catch (err) {
         console.error('販売記録の保存に失敗:', err);
         // 一覧に載らなかった本体画像を残さない（失敗しても害は容量だけなので結果は問わない）
         if (dataWritten) database.ref('salesPhotoData/' + id).remove().catch(() => {});
         showToast('保存に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
-        delete form.dataset.saving;
+        delete form.dataset.busy;
         btn.disabled = false;
         btn.textContent = '保存';
     }
@@ -12767,44 +12835,168 @@ function openSalesPhotoDetail(id) {
                 <h2 class="modal-title">📸 ${spEscape(it.title)}</h2>
                 <button class="modal-close" onclick="this.closest('.modal-overlay').remove()">×</button>
             </div>
-            <form class="modal-body" onsubmit="submitSalesPhotoEdit(event, this, '${it.id}')">
-                <div class="sales-photo-viewer" onclick="this.classList.toggle('zoomed')">
-                    <div class="no-reports-message">写真を読み込み中...</div>
+            <form class="modal-body" data-mode="detail" data-id="${it.id}" onsubmit="submitSalesPhotoEdit(event, this, '${it.id}')">
+                <div class="sales-photo-gallery"></div>
+                <div class="form-group">
+                    <label>写真を足す</label>
+                    ${spPickerHtml()}
                 </div>
-                <p class="sales-photo-hint">写真をタップすると拡大・縮小できます</p>
                 ${spFieldsHtml(it)}
                 <p class="sales-photo-hint">登録: ${spEscape(it.createdBy || '不明')}${it.createdAt ? ' ・ ' + spEscape(formatDateTime(it.createdAt)) : ''}</p>
                 <div class="modal-actions">
-                    <button type="button" class="btn btn-danger" onclick="deleteSalesPhoto('${it.id}', this)">削除</button>
+                    <button type="button" class="btn btn-danger" onclick="deleteSalesPhoto('${it.id}', this)">記録ごと削除</button>
                     <button type="button" class="btn btn-secondary" onclick="this.closest('.modal-overlay').remove()">閉じる</button>
                     <button type="submit" class="btn btn-primary">変更を保存</button>
                 </div>
             </form>
         </div>`);
+    spRenderGallery(modal, it);
+}
 
-    const viewer = modal.querySelector('.sales-photo-viewer');
-    database.ref('salesPhotoData/' + id + '/image').once('value').then(snap => {
-        if (!modal.isConnected) return;
-        const src = spSafeImage(snap.val());
-        viewer.textContent = '';
-        if (!src) {
-            viewer.innerHTML = '<div class="no-reports-message">写真が見つかりませんでした。</div>';
-            return;
-        }
-        const img = new Image();
-        img.alt = it.title || '';
-        img.src = src;
-        viewer.appendChild(img);
-    }).catch(err => {
-        console.error('販売記録の写真取得に失敗:', err);
-        if (modal.isConnected) viewer.innerHTML = '<div class="no-reports-message">写真を読み込めませんでした。通信状態を確認してください。</div>';
+// 詳細画面の写真一覧。種類ごとにまとめて縦に並べ、本体画像は1枚ずつ後から読み込む
+function spRenderGallery(modal, it) {
+    const gallery = modal.querySelector('.sales-photo-gallery');
+    if (!gallery) return;
+    const photos = spPhotos(it);
+    gallery.innerHTML = (Object.entries(SALES_PHOTO_KINDS).map(([k, v]) => {
+        const list = photos.filter(p => p.kind === k);
+        if (!list.length) return '';
+        return `
+            <h4 class="sales-photo-heading">${v.icon} ${v.name} <span>${list.length}枚</span></h4>
+            ${list.map(p => `
+                <div class="sales-photo-viewer" data-pid="${p.pid}" onclick="this.classList.toggle('zoomed')">
+                    <div class="no-reports-message">写真を読み込み中...</div>
+                </div>
+                <div class="sales-photo-viewer-actions">
+                    <button type="button" class="sales-photo-link" onclick="deleteSalesPhotoImage('${it.id}', '${p.pid}', this)">この写真を削除</button>
+                </div>`).join('')}`;
+    }).join('') || '<div class="no-reports-message">写真がありません。</div>')
+        + (photos.length ? '<p class="sales-photo-hint">写真をタップすると拡大・縮小できます</p>' : '');
+
+    photos.forEach(p => {
+        const viewer = gallery.querySelector(`.sales-photo-viewer[data-pid="${p.pid}"]`);
+        database.ref(spImagePath(it.id, p)).once('value').then(snap => {
+            if (!viewer.isConnected) return;
+            const src = spSafeImage(snap.val());
+            viewer.textContent = '';
+            if (!src) {
+                viewer.innerHTML = '<div class="no-reports-message">写真が見つかりませんでした。</div>';
+                return;
+            }
+            const img = new Image();
+            img.alt = `${it.title || ''}（${SALES_PHOTO_KINDS[p.kind].name}）`;
+            img.src = src;
+            viewer.appendChild(img);
+        }).catch(err => {
+            console.error('販売記録の写真取得に失敗:', err);
+            if (viewer.isConnected) viewer.innerHTML = '<div class="no-reports-message">写真を読み込めませんでした。通信状態を確認してください。</div>';
+        });
     });
+}
+
+// 記録の photos を保存用の形にする（1件1枚だった頃の記録は、ここで初めて photos を持つ）
+function spPhotosToStore(photos) {
+    const out = {};
+    photos.forEach(p => {
+        out[p.pid] = { kind: p.kind, thumb: p.thumb, order: p.order };
+        if (p.legacy) out[p.pid].legacy = true;
+    });
+    return out;
+}
+
+// 詳細画面から、既にある記録へ写真を足す（選んだその場で保存する）
+async function spAddPhotosToRecord(form, files, kind) {
+    const id = form.dataset.id;
+    const it = salesPhotoIndex.find(x => x.id === id);
+    if (!it || form.dataset.busy) return;
+    const status = form.querySelector('.sales-photo-status');
+    form.dataset.busy = '1';
+    let added = 0;
+    try {
+        for (const file of files) {
+            const photos = spPhotos(it);
+            if (photos.length >= SALES_PHOTO_MAX_PER_RECORD) {
+                showToast(`1件に入れられる写真は${SALES_PHOTO_MAX_PER_RECORD}枚までです。`, 'error');
+                break;
+            }
+            status.textContent = `写真を追加中... (${added + 1}/${files.length})`;
+            const thumb = await compressImage(file, SALES_PHOTO_THUMB_EDGE, 0.6);
+            const image = await spCompressFull(file);
+            const pid = spNewPid();
+            const entry = { kind, thumb, order: photos.reduce((m, p) => Math.max(m, p.order), -1) + 1 };
+            await database.ref(`salesPhotoData/${id}/images/${pid}`).set(image);
+            try {
+                if (it.photos && typeof it.photos === 'object') {
+                    await database.ref(`salesPhotoIndex/${id}/photos/${pid}`).set(entry);
+                    it.photos[pid] = entry;
+                } else {
+                    // 1件1枚だった頃の記録: 元の1枚も含めた photos をまとめて書く
+                    const all = spPhotosToStore(photos);
+                    all[pid] = entry;
+                    await database.ref(`salesPhotoIndex/${id}/photos`).set(all);
+                    it.photos = all;
+                }
+            } catch (err) {
+                database.ref(`salesPhotoData/${id}/images/${pid}`).remove().catch(() => {});
+                throw err;
+            }
+            added++;
+        }
+        if (added) {
+            trackUsage('edit_sales_photo', it.title);
+            showToast(`写真を${added}枚追加しました`);
+        }
+    } catch (err) {
+        console.error('販売記録への写真追加に失敗:', err);
+        showToast(added ? `${added}枚は追加できましたが、残りは失敗しました。もう一度お試しください。` : '写真を追加できませんでした。通信状態を確認して、もう一度お試しください。', 'error');
+    } finally {
+        delete form.dataset.busy;
+        status.textContent = '';
+        const modal = form.closest('.modal-overlay');
+        if (modal && modal.isConnected) spRenderGallery(modal, it);
+        renderSalesPhotos();
+    }
+}
+
+function deleteSalesPhotoImage(id, pid, button) {
+    const it = salesPhotoIndex.find(x => x.id === id);
+    const form = button.closest('form');
+    if (!it || form.dataset.busy) return;
+    const photos = spPhotos(it);
+    const photo = photos.find(p => p.pid === pid);
+    if (!photo) return;
+    if (photos.length <= 1) {
+        showToast('最後の1枚は外せません。不要なら「記録ごと削除」を使ってください。', 'error');
+        return;
+    }
+    if (!confirm('この写真を削除しますか？\n元に戻せません。')) return;
+    form.dataset.busy = '1';
+    // 一覧 → 本体の順に消す（途中で失敗しても、一覧に出るのに開けない写真は作らない）
+    database.ref(`salesPhotoIndex/${id}/photos/${pid}`).remove()
+        .then(() => {
+            delete it.photos[pid];
+            return database.ref(spImagePath(id, photo)).remove();
+        })
+        .then(() => {
+            trackUsage('edit_sales_photo', it.title);
+            showToast('写真を削除しました');
+        })
+        .catch(err => {
+            console.error('販売記録の写真削除に失敗:', err);
+            showToast('削除に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
+        })
+        .then(() => {
+            delete form.dataset.busy;
+            const modal = form.closest('.modal-overlay');
+            if (modal && modal.isConnected) spRenderGallery(modal, it);
+            renderSalesPhotos();
+        });
 }
 
 function submitSalesPhotoEdit(event, form, id) {
     event.preventDefault();
     const it = salesPhotoIndex.find(x => x.id === id);
-    if (!it) return;
+    if (!it || form.dataset.busy) return;
     const fields = spReadFields(form);
     if (!spParseDate(fields.date) || !fields.title) {
         showToast('日付とタイトルを入力してください。', 'error');
@@ -12825,8 +13017,8 @@ function submitSalesPhotoEdit(event, form, id) {
 
 function deleteSalesPhoto(id, button) {
     const it = salesPhotoIndex.find(x => x.id === id);
-    if (!it) return;
-    if (!confirm(`「${it.title}」を削除しますか？\n写真も消え、元に戻せません。`)) return;
+    if (!it || button.closest('form').dataset.busy) return;
+    if (!confirm(`「${it.title}」を削除しますか？\n入っている写真もすべて消え、元に戻せません。`)) return;
     // 一覧 → 本体の順に消す（途中で失敗しても、一覧に出るのに開けない状態にはしない）
     database.ref('salesPhotoIndex/' + id).remove()
         .then(() => database.ref('salesPhotoData/' + id).remove())
