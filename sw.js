@@ -14,8 +14,8 @@ self.addEventListener('push', (event) => {
         await self.registration.showNotification(d.title || 'シフト管理アプリ', {
             body: d.body || '新しい申請があります',
             tag: 'shift-app-request-' + (d.requestId || Date.now()),
-            icon: '/icon-192.png',
-            badge: '/icon-192.png',
+            icon: '/icon-192.png?v=20261203',
+            badge: '/icon-192.png?v=20261203',
             data: { url: '/index.html' }
         });
         if ('setAppBadge' in navigator) {

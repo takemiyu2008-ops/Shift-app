@@ -12370,6 +12370,29 @@ function applySalesPhotoAccess(ok) {
     salesPhotoAccess = ok;
     const section = document.getElementById('salesPhotoSection');
     if (section) section.style.display = ok ? '' : 'none';
+    const jumpBtn = document.getElementById('salesPhotoJumpBtn');
+    if (jumpBtn) jumpBtn.style.display = ok ? '' : 'none';
+}
+
+// 画面上部の「販売記録」ボタン: 下にあるアルバムの欄まで、途中の折りたたみを開きながら移動する
+function jumpToSalesPhotos() {
+    if (!salesPhotoAccess) return;
+    const section = document.getElementById('salesPhotoSection');
+    if (!section) return;
+    // 外側から順に、閉じているものだけ見出しをクリックして開く（各見出しの既存処理をそのまま使う）
+    [
+        ['advisorGroupHeader', 'advisorGroupContent'],
+        ['reportsGroupHeader', 'reportsGroupContent']
+    ].forEach(([headerId, contentId]) => {
+        const header = document.getElementById(headerId);
+        const content = document.getElementById(contentId);
+        if (header && content && content.classList.contains('collapsed')) header.click();
+    });
+    const content = document.getElementById('salesPhotoContent');
+    const header = section.querySelector('.advisor-header');
+    if (header && content && content.classList.contains('collapsed')) header.click();
+    // 展開で高さが変わった後にスクロールする
+    setTimeout(() => section.scrollIntoView({ behavior: 'smooth', block: 'start' }), 120);
 }
 
 // ログイン確定後に呼ぶ。店長か、名簿（salesPhotoViewers）に載っている人にだけ欄を出す
@@ -12402,6 +12425,8 @@ function resetSalesPhotos() {
 }
 
 function initSalesPhotoToggle() {
+    const jumpBtn = document.getElementById('salesPhotoJumpBtn');
+    if (jumpBtn) jumpBtn.onclick = jumpToSalesPhotos;
     const container = document.getElementById('salesPhotoSection');
     if (!container) return;
     const header = container.querySelector('.advisor-header');

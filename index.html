@@ -8,8 +8,8 @@
     <meta name="description" content="ガントチャート形式のシフト管理アプリ - シフトの追加・編集・申請が簡単に行えます">
     <title>シフト管理アプリ</title>
     <!-- PWA（ホーム画面アイコン・プッシュ通知用） -->
-    <link rel="manifest" href="/manifest.json">
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+    <link rel="manifest" href="/manifest.json?v=20261203">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=20261203">
     <meta name="theme-color" content="#0f172a">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="シフト管理">
@@ -219,6 +219,8 @@
                 </div>
                 <!-- 発注・スケジュール情報へ移動（グループはシフト表の下にある） -->
                 <button type="button" id="infoJumpBtn" class="btn btn-secondary" title="発注・スケジュール情報へ移動">📋 情報</button>
+                <!-- 販売記録アルバムへ移動（見られる人にだけ表示。出し分けは applySalesPhotoAccess） -->
+                <button type="button" id="salesPhotoJumpBtn" class="btn btn-secondary" style="display: none;" title="販売記録アルバムへ移動">📸 販売記録</button>
             </div>
         </header>
 
@@ -1182,7 +1184,7 @@
         </div>
     </div>
 
-    <script defer src="app.js?v=20261203" charset="UTF-8"></script>
+    <script defer src="app.js?v=20261203b" charset="UTF-8"></script>
 </body>
 
 </html>
