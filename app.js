@@ -12216,7 +12216,7 @@ const PUSH_VAPID_KEY = '';
 let swRegistration = null;
 
 if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js')
+    navigator.serviceWorker.register('sw.js')
         .then(reg => { swRegistration = reg; })
         .catch(err => console.error('Service Worker 登録失敗:', err));
 }

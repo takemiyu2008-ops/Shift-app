@@ -1,6 +1,7 @@
 // シフト管理アプリ Service Worker
 // 役割はプッシュ通知の表示とアイコンバッジ更新のみ。
 // fetch ハンドラは持たない（オフラインキャッシュはせず、Hosting の no-cache 配信に任せる）。
+// パスはすべて相対で書く（Firebase Hosting の直下と、GitHub Pages の /Shift-app/ 配下の両方で動かすため）。
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
@@ -14,9 +15,9 @@ self.addEventListener('push', (event) => {
         await self.registration.showNotification(d.title || 'シフト管理アプリ', {
             body: d.body || '新しい申請があります',
             tag: 'shift-app-request-' + (d.requestId || Date.now()),
-            icon: '/icon-192.png?v=20261203',
-            badge: '/icon-192.png?v=20261203',
-            data: { url: '/index.html' }
+            icon: 'icon-192.png?v=20261203',
+            badge: 'icon-192.png?v=20261203',
+            data: { url: 'index.html' }
         });
         if ('setAppBadge' in navigator) {
             const n = parseInt(d.badgeCount || '0', 10);
@@ -33,6 +34,6 @@ self.addEventListener('notificationclick', (event) => {
     event.waitUntil((async () => {
         const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
         if (wins.length > 0) return wins[0].focus();
-        return self.clients.openWindow((event.notification.data && event.notification.data.url) || '/index.html');
+        return self.clients.openWindow((event.notification.data && event.notification.data.url) || 'index.html');
     })());
 });
