@@ -13235,6 +13235,38 @@ function laborWorkOnDate(dateStr, index) {
     return byName;
 }
 
+// その日に始まる承認済みの有給を、名前ごとの区間（分）にまとめる。
+// 有給は「予定していた勤務を働いたものとして」賃金を計上するので、申請に残っている勤務時間を使う。
+// 時間の記録が無い古い申請は金額を出せないため unknown に名前を入れる
+function laborLeaveOnDate(dateStr, index) {
+    const byName = new Map();
+    const unknown = [];
+    index.approvedLeaves.forEach(l => {
+        if (!(dateStr >= l.startDate && dateStr <= l.endDate)) return;
+        const hasTimes = l.shiftTimes && Object.keys(l.shiftTimes).length > 0;
+        const hasSelected = l.selectedShifts && l.selectedShifts.length > 0;
+        let slots = [];
+        if (hasTimes) {
+            if (l.shiftTimes[dateStr]) slots = [l.shiftTimes[dateStr]];
+        } else if (hasSelected) {
+            slots = l.selectedShifts.filter(x => x.date === dateStr);
+        } else {
+            unknown.push(l.name);
+            return;
+        }
+        slots.forEach(t => {
+            const start = Math.round(Number(t.startHour) * 60);
+            let end = Math.round(Number(t.endHour) * 60);
+            if (!Number.isFinite(start) || !Number.isFinite(end)) { unknown.push(l.name); return; }
+            if (t.overnight || end < start) end += 1440;
+            if (end <= start) return;
+            if (!byName.has(l.name)) byName.set(l.name, []);
+            byName.get(l.name).push([start, end]);
+        });
+    });
+    return { byName, unknown };
+}
+
 // 1か月ぶんを計算する。month は 0〜11
 function calcMonthLabor(year, month, wages, employees, index) {
     const lastDay = new Date(year, month + 1, 0).getDate();
@@ -13244,19 +13276,20 @@ function calcMonthLabor(year, month, wages, employees, index) {
     const days = [];
     const unregistered = new Set();
     const excluded = new Set();
-    const monthlyEntries = new Map(); // 名前 → その月の出勤日の明細
+    const leaveUnknown = new Set();
+    const monthlyEntries = new Map(); // 名前 → その月の出勤日・有給日の明細
 
     for (let d = 1; d <= lastDay; d++) {
         const dateStr = formatDate(new Date(year, month, d));
         const entries = [];
-        laborWorkOnDate(dateStr, index).forEach((parts, name) => {
+        const addEntry = (parts, name, isLeave) => {
             const emp = empByName.get(name);
             const wage = (emp && wages[emp.id]) || null;
             if (wage && wage.type === 'excluded') { excluded.add(name); return; }
             const span = parts.reduce((sum, [a, b]) => sum + (b - a), 0);
             const night = parts.reduce((sum, [a, b]) => sum + laborNightMinutes(a, b), 0);
             const breakMinutes = (wage && Number.isFinite(wage.breakMinutes)) ? wage.breakMinutes : null;
-            const entry = { name, ...calcLaborDay(span, night, breakMinutes), cost: 0, type: 'none' };
+            const entry = { name, ...calcLaborDay(span, night, breakMinutes), cost: 0, type: 'none', leave: isLeave };
             if (wage && wage.type === 'monthly' && wage.amount > 0) {
                 entry.type = 'monthly';
                 entry.overtimeMin = 0;
@@ -13269,12 +13302,20 @@ function calcMonthLabor(year, month, wages, employees, index) {
                 unregistered.add(name);
             }
             entries.push(entry);
+        };
+        laborWorkOnDate(dateStr, index).forEach((parts, name) => addEntry(parts, name, false));
+        const leave = laborLeaveOnDate(dateStr, index);
+        leave.byName.forEach((parts, name) => addEntry(parts, name, true));
+        leave.unknown.forEach(name => {
+            const emp = empByName.get(name);
+            if (emp && wages[emp.id] && wages[emp.id].type === 'excluded') return;
+            leaveUnknown.add(name);
         });
-        entries.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+        entries.sort((a, b) => a.name.localeCompare(b.name, 'ja') || (a.leave ? 1 : 0) - (b.leave ? 1 : 0));
         days.push({ date: dateStr, entries });
     }
 
-    // 月給は出勤日に均等に割り、端数は最後の出勤日に寄せて月合計を月給に一致させる
+    // 月給は出勤日（有給の日も含む）に均等に割り、端数は最後の出勤日に寄せて月合計を月給に一致させる
     monthlyEntries.forEach(({ amount, list }) => {
         const per = Math.floor(amount / list.length);
         list.forEach(e => { e.cost = per; });
@@ -13290,14 +13331,17 @@ function calcMonthLabor(year, month, wages, employees, index) {
     let totalWorkMin = 0;
     days.forEach(day => {
         day.cost = day.entries.reduce((sum, e) => sum + e.cost, 0);
-        day.workMin = day.entries.reduce((sum, e) => sum + e.workMin, 0);
+        // 労働時間と人数は実際に働くぶんだけ。有給は金額にだけ入れる
+        day.workMin = day.entries.reduce((sum, e) => sum + (e.leave ? 0 : e.workMin), 0);
+        day.people = day.entries.filter(e => !e.leave).length;
+        day.leaveCount = day.entries.filter(e => e.leave).length;
         totalCost += day.cost;
         totalWorkMin += day.workMin;
     });
 
     return {
         days, totalCost, totalWorkMin,
-        unregistered: [...unregistered], excluded: [...excluded], monthlyNoShift
+        unregistered: [...unregistered], excluded: [...excluded], leaveUnknown: [...leaveUnknown], monthlyNoShift
     };
 }
 
@@ -13391,6 +13435,10 @@ function renderLaborCostAdmin(container) {
         warnings.push(`月給の人で今月シフトが無いため計上0円: ${result.monthlyNoShift.map(spEscape).join('、')}`);
     }
 
+    if (result.leaveUnknown.length) {
+        warnings.push(`有給の勤務時間が記録に無く計上0円: ${result.leaveUnknown.map(spEscape).join('、')}`);
+    }
+
     let html = `
         <div class="labor-cost">
             <div class="labor-month-nav">
@@ -13399,7 +13447,7 @@ function renderLaborCostAdmin(container) {
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">翌月 ▶</button>
                 <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今月</button>
             </div>
-            <p class="labor-note">シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。週40時間超の割増・交通費・社会保険料・有給の賃金は含みません。</p>
+            <p class="labor-note">シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。</p>
             ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
             <div class="fixed-shift-summary">
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}
@@ -13426,7 +13474,7 @@ function renderLaborCostAdmin(container) {
         html += `
             <tr class="${rowClass}" onclick="laborToggleDay('${day.date}')">
                 <td>${open ? '▼' : '▶'} ${spDateLabel(day.date)}</td>
-                <td>${day.entries.length}人</td>
+                <td>${day.people}人${day.leaveCount ? `<span class="labor-tag">有給${day.leaveCount}</span>` : ''}</td>
                 <td>${laborDuration(day.workMin)}</td>
                 <td class="labor-amount">${laborYen(day.cost)}</td>
             </tr>`;
@@ -13440,8 +13488,9 @@ function renderLaborCostAdmin(container) {
                 day.entries.forEach(e => {
                     const tag = e.type === 'monthly' ? '<span class="labor-tag">月給</span>'
                         : (e.type === 'none' ? '<span class="labor-tag warn">未登録</span>' : '');
+                    const leaveTag = e.leave ? '<span class="labor-tag">有給</span>' : '';
                     html += `<tr>
-                        <td>${spEscape(e.name)} ${tag}</td>
+                        <td>${spEscape(e.name)} ${leaveTag}${tag}</td>
                         <td>${laborDuration(e.breakMin)}</td>
                         <td>${laborDuration(e.workMin)}</td>
                         <td>${laborDuration(e.nightMin)}</td>
