@@ -9517,3 +9517,150 @@ body.print-layout .shift-bar .shift-time {
 }
 
 .sales-photo-link:hover { color: var(--danger); }
+
+/* ========================================
+   人件費集計（店長専用タブ）
+   ======================================== */
+.labor-month-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+}
+
+.labor-month-label {
+    font-size: 1.15rem;
+    min-width: 7.5em;
+    text-align: center;
+    color: var(--text-primary);
+}
+
+.labor-note {
+    font-size: 0.8rem;
+    color: var(--text-muted);
+    line-height: 1.6;
+    margin: 0 0 12px;
+}
+
+.labor-warning {
+    font-size: 0.85rem;
+    color: #f59e0b;
+    margin: 0 0 8px;
+}
+
+.labor-empty {
+    color: var(--text-muted);
+    text-align: center;
+    padding: 16px;
+}
+
+.labor-table,
+.labor-detail-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+}
+
+.labor-table th,
+.labor-table td,
+.labor-detail-table th,
+.labor-detail-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-color);
+    text-align: right;
+    white-space: nowrap;
+}
+
+.labor-table th:first-child,
+.labor-table td:first-child,
+.labor-detail-table th:first-child,
+.labor-detail-table td:first-child {
+    text-align: left;
+}
+
+.labor-table th,
+.labor-detail-table th {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-muted);
+}
+
+.labor-day-row { cursor: pointer; }
+.labor-day-row:hover,
+.labor-day-row.is-open { background: rgba(148, 163, 184, 0.12); }
+.labor-day-row.is-today td:first-child { font-weight: 700; box-shadow: inset 3px 0 0 var(--primary); }
+.labor-day-row.is-saturday td:first-child { color: #3b82f6; }
+.labor-day-row.is-sunday td:first-child { color: #ef4444; }
+
+.labor-amount {
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+.labor-detail-row > td {
+    padding: 4px 0 12px 16px;
+    white-space: normal;
+    overflow-x: auto;
+}
+
+.labor-detail-table { font-size: 0.85rem; }
+
+.labor-tag {
+    display: inline-block;
+    font-size: 0.7rem;
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted);
+    vertical-align: middle;
+}
+
+.labor-tag.warn { color: #f59e0b; border-color: #f59e0b; }
+
+.labor-heading {
+    margin: 28px 0 8px;
+    color: var(--text-primary);
+}
+
+.labor-wage-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.labor-wage-name {
+    flex: 1 1 8em;
+    min-width: 6em;
+    color: var(--text-primary);
+}
+
+.labor-wage-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 0.85rem;
+    color: var(--text-muted);
+}
+
+.labor-wage-row select,
+.labor-wage-row input {
+    padding: 6px 8px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: 0.9rem;
+}
+
+.labor-wage-amount { width: 7.5em; text-align: right; }
+.labor-wage-break { width: 5em; text-align: right; }
+.labor-wage-row input:disabled { opacity: 0.4; }
+
+.labor-wage-actions {
+    margin-top: 16px;
+    text-align: right;
+}

@@ -350,6 +350,7 @@ auth.onAuthStateChanged((user) => {
 
                 // 販売記録アルバムを見られる人かどうかを確認し、該当者にだけ欄を出す
                 initSalesPhotoAccess();
+                applyLaborCostAccess();
 
                 // 本当のログイン時だけ、未読のお知らせをポップアップ表示（リロードでは出さない）
                 if (isFreshLogin) showLoginAnnouncements(user.uid, userData);
@@ -411,6 +412,7 @@ auth.onAuthStateChanged((user) => {
         }
         if (dataListenersAttached && typeof detachDataListeners === 'function') detachDataListeners();
         if (typeof resetSalesPhotos === 'function') resetSalesPhotos();
+        if (typeof resetLaborCost === 'function') resetLaborCost();
 
         clearLoginRecorded();
 
@@ -1486,11 +1488,8 @@ function initGanttDelegation() {
 }
 
 // ガントチャート
-function renderGanttBody(todayStr = formatDate(new Date())) {
-    const body = document.getElementById('ganttBody');
-    initGanttDelegation();
-    body.innerHTML = '';
-
+// 描画・集計1回ぶんの索引を作る。ガントチャートと人件費集計の両方が使う
+function buildShiftIndex() {
     // 描画1回ぶんの索引。全期間ぶん溜まったシフトを1日ごとに何度も走査しないよう、先に日付で束ねる
     // （配列内の並びは元の state と同じ順になる）
     const groupByDate = (list) => {
@@ -1508,6 +1507,199 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
     // 休日・有給の判定はどれも承認済みだけを見るので、先に絞っておく
     const approvedLeaves = state.leaveRequests.filter(r => r.status === 'approved');
     const approvedHolidays = state.holidayRequests.filter(r => r.status === 'approved');
+    return { shiftsOn, overridesOn, approvedLeaves, approvedHolidays };
+}
+
+// 指定日のガントチャートに並ぶ勤務の一覧を返す（通常シフト・固定シフト・単日上書き・交代・
+// 承認済みの休日と有給を反映したもの）。画面には触らない。
+// 注意: 夜勤の翌日継続分（isOvernightContinuation）と、休日上書き（isDayOff）の要素も含まれる
+function collectDayShifts(dateStr, index) {
+    const { shiftsOn, overridesOn, approvedLeaves, approvedHolidays } = index;
+    const date = spParseDate(dateStr);
+    const dayOfWeek = date.getDay();
+
+    // シフト収集
+    const dayShifts = shiftsOn(dateStr);
+    const prevDate = new Date(date); prevDate.setDate(prevDate.getDate() - 1);
+    const prevStr = formatDate(prevDate);
+    const overnight = shiftsOn(prevStr).filter(s => s.overnight).map(s => ({
+        ...s, id: `on-${s.id}`, date: dateStr, startHour: 0, endHour: s.endHour, isOvernightContinuation: true
+    }));
+
+    // 有給による上書きシフトのIDを取得
+    const leaveOverrideFixedIds = dayShifts
+        .filter(s => s.isLeaveOverride && s.fixedShiftOverride)
+        .map(s => s.fixedShiftOverride);
+
+    // この日の単日上書きデータを取得
+    const dayOverrides = overridesOn(dateStr);
+
+    // 臨時シフト：イベント日は固定シフトを停止
+    const specialEvent = getSpecialEvent(dateStr);
+    const isSpecialDay = specialEvent && specialEvent.suppressFixed !== false;
+    // 固定シフト（ただし、同じ日・同じ時間帯に通常シフトがある場合は除外、有給上書きも除外）
+    const fixed = state.fixedShifts.filter(f => {
+        // 曜日チェック
+        // イベント日は固定シフトを停止
+        if (isSpecialDay) return false;
+        if (f.dayOfWeek !== dayOfWeek) return false;
+        // 有効期間チェック
+        if (f.startDate && dateStr < f.startDate) return false;
+        if (f.endDate && dateStr > f.endDate) return false;
+        return true;
+    }).map(f => {
+        // 単日上書きがあるか確認
+        const override = dayOverrides.find(o => o.fixedShiftId === f.id);
+        if (override) {
+            // 休日上書きの場合は休日バーとして表示
+            if (override.isDayOff) {
+                return {
+                    ...f,
+                    id: `fx-${f.id}-${dateStr}`,
+                    date: dateStr,
+                    isFixed: true,
+                    hasOverride: true,
+                    isDayOff: true,
+                    overrideId: override.id
+                };
+            }
+            // 上書きデータを適用
+            return {
+                ...f,
+                ...override,
+                id: `fx-${f.id}-${dateStr}`,
+                date: dateStr,
+                isFixed: true,
+                hasOverride: true,
+                overrideId: override.id
+            };
+        }
+        return {
+            ...f, id: `fx-${f.id}-${dateStr}`, date: dateStr, isFixed: true
+        };
+    }).filter(f => {
+        // 有給による上書きがある場合は除外
+        if (leaveOverrideFixedIds.includes(f.id.replace(`fx-`, '').replace(`-${dateStr}`, ''))) {
+            return false;
+        }
+        // 元のIDを取得（fx-xxx-dateStr形式から）
+        const originalId = f.id.split('-')[1];
+        if (leaveOverrideFixedIds.includes(originalId)) {
+            return false;
+        }
+        // 同じ日・同じ固定シフトから交代された通常シフトがあるか確認
+        return !dayShifts.some(s =>
+            s.swapHistory &&
+            s.startHour === f.startHour &&
+            s.endHour === f.endHour &&
+            s.swapHistory.previousName === f.name
+        );
+    });
+
+    const prevDow = (dayOfWeek + 6) % 7;
+    // 有給による上書きを夜勤継続分にも適用
+    const leaveOverrideFixedIdsForOvernight = shiftsOn(prevStr)
+        .filter(s => s.isLeaveOverride && s.fixedShiftOverride)
+        .map(s => s.fixedShiftOverride);
+
+    // 前日の単日上書きデータを取得
+    const prevDayOverrides = overridesOn(prevStr);
+            
+    const fixedOvernight = state.fixedShifts.filter(f => {
+        // 曜日・夜勤チェック
+        // 前日がイベント日の場合は固定夜勤継続も停止
+        const prevSpecialEvent = getSpecialEvent(prevStr);
+        if (prevSpecialEvent && prevSpecialEvent.suppressFixed !== false) return false;
+        if (f.dayOfWeek !== prevDow) return false;
+        // 有効期間チェック（前日の日付でチェック）
+        if (f.startDate && prevStr < f.startDate) return false;
+        if (f.endDate && prevStr > f.endDate) return false;
+        // 単日上書きを考慮した実効の夜勤フラグで判定
+        // （上書きで夜勤化した日は継続を出し、夜勤解除・休日化した日は出さない）
+        const override = prevDayOverrides.find(o => o.fixedShiftId === f.id);
+        return override ? (!override.isDayOff && !!override.overnight) : !!f.overnight;
+    }).map(f => {
+        // 単日上書きがあるか確認
+        const override = prevDayOverrides.find(o => o.fixedShiftId === f.id);
+        // 休日上書きの場合は夜勤継続なし
+        if (override && override.isDayOff) return null;
+        if (override && override.overnight) {
+            return {
+                ...f,
+                ...override,
+                id: `fxo-${f.id}-${dateStr}`,
+                date: dateStr,
+                startHour: 0,
+                endHour: override.endHour,
+                isFixed: true,
+                isOvernightContinuation: true,
+                hasOverride: true,
+                overrideId: override.id
+            };
+        }
+        return {
+            ...f, id: `fxo-${f.id}-${dateStr}`, date: dateStr, startHour: 0, endHour: f.endHour, isFixed: true, isOvernightContinuation: true
+        };
+    }).filter(f => {
+        if (!f) return false;
+        const originalId = f.id.split('-')[1];
+        if (leaveOverrideFixedIdsForOvernight.includes(originalId)) return false;
+        // 前日に交代済みの通常シフトがある場合は旧担当の継続バーを出さない
+        const orig = state.fixedShifts.find(x => x.id === originalId);
+        const swappedPrev = orig && shiftsOn(prevStr).some(s =>
+            s.swapHistory &&
+            s.swapHistory.previousName === orig.name &&
+            s.startHour === orig.startHour &&
+            s.endHour === orig.endHour
+        );
+        return !swappedPrev;
+    });
+
+    // 通常シフトからhiddenフラグのものを除外
+    const visibleDayShifts = dayShifts.filter(s => !s.hidden && !s.isLeaveOverride);
+    const visibleOvernight = overnight.filter(s => !s.hidden && !s.isLeaveOverride);
+
+    const all = [...visibleDayShifts, ...visibleOvernight, ...fixed, ...fixedOvernight];
+
+    // 指定日を起点とする承認済みの休日・有給があるか判定
+    const isOffOnDate = (name, d) => {
+        const covers = (r) => {
+            if (r.status !== 'approved') return false;
+            if (r.name !== name) return false;
+            if (r.halfDayType) return false; // 半休は除外対象外
+            if (!(d >= r.startDate && d <= r.endDate)) return false;
+
+            // shiftTimesがある場合は、該当日のデータが存在するかチェック（最優先）
+            if (r.shiftTimes && Object.keys(r.shiftTimes).length > 0) {
+                return !!r.shiftTimes[d];
+            }
+            // selectedShiftsがある場合は、該当日のシフトが存在するかチェック
+            if (r.selectedShifts && r.selectedShifts.length > 0) {
+                return r.selectedShifts.some(s => s.date === d);
+            }
+            // どちらもない場合は従来の期間ベースの除外
+            return true;
+        };
+        return approvedHolidays.some(covers) || approvedLeaves.some(covers);
+    };
+
+    // 全日休み・有給の担当者のシフトを除外したリスト
+    // 夜勤の翌日継続バーは前日開始のシフトなので、前日を起点日として判定する
+    const filteredAll = all.filter(s => {
+        const originDate = s.isOvernightContinuation ? prevStr : dateStr;
+        return !isOffOnDate(s.name, originDate);
+    });
+
+    return filteredAll;
+}
+
+function renderGanttBody(todayStr = formatDate(new Date())) {
+    const body = document.getElementById('ganttBody');
+    initGanttDelegation();
+    body.innerHTML = '';
+
+    const shiftIndex = buildShiftIndex();
+    const { approvedLeaves, approvedHolidays } = shiftIndex;
 
     for (let i = 0; i < 7; i++) {
         const date = new Date(state.currentWeekStart);
@@ -1620,177 +1812,8 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
             timeline.appendChild(nowLine);
         }
 
-        // シフト収集
-        const dayShifts = shiftsOn(dateStr);
-        const prevDate = new Date(date); prevDate.setDate(prevDate.getDate() - 1);
-        const prevStr = formatDate(prevDate);
-        const overnight = shiftsOn(prevStr).filter(s => s.overnight).map(s => ({
-            ...s, id: `on-${s.id}`, date: dateStr, startHour: 0, endHour: s.endHour, isOvernightContinuation: true
-        }));
-
-        // 有給による上書きシフトのIDを取得
-        const leaveOverrideFixedIds = dayShifts
-            .filter(s => s.isLeaveOverride && s.fixedShiftOverride)
-            .map(s => s.fixedShiftOverride);
-
-        // この日の単日上書きデータを取得
-        const dayOverrides = overridesOn(dateStr);
-
-        // 臨時シフト：イベント日は固定シフトを停止
-        const specialEvent = getSpecialEvent(dateStr);
-        const isSpecialDay = specialEvent && specialEvent.suppressFixed !== false;
-        // 固定シフト（ただし、同じ日・同じ時間帯に通常シフトがある場合は除外、有給上書きも除外）
-        const fixed = state.fixedShifts.filter(f => {
-            // 曜日チェック
-            // イベント日は固定シフトを停止
-            if (isSpecialDay) return false;
-            if (f.dayOfWeek !== dayOfWeek) return false;
-            // 有効期間チェック
-            if (f.startDate && dateStr < f.startDate) return false;
-            if (f.endDate && dateStr > f.endDate) return false;
-            return true;
-        }).map(f => {
-            // 単日上書きがあるか確認
-            const override = dayOverrides.find(o => o.fixedShiftId === f.id);
-            if (override) {
-                // 休日上書きの場合は休日バーとして表示
-                if (override.isDayOff) {
-                    return {
-                        ...f,
-                        id: `fx-${f.id}-${dateStr}`,
-                        date: dateStr,
-                        isFixed: true,
-                        hasOverride: true,
-                        isDayOff: true,
-                        overrideId: override.id
-                    };
-                }
-                // 上書きデータを適用
-                return {
-                    ...f,
-                    ...override,
-                    id: `fx-${f.id}-${dateStr}`,
-                    date: dateStr,
-                    isFixed: true,
-                    hasOverride: true,
-                    overrideId: override.id
-                };
-            }
-            return {
-                ...f, id: `fx-${f.id}-${dateStr}`, date: dateStr, isFixed: true
-            };
-        }).filter(f => {
-            // 有給による上書きがある場合は除外
-            if (leaveOverrideFixedIds.includes(f.id.replace(`fx-`, '').replace(`-${dateStr}`, ''))) {
-                return false;
-            }
-            // 元のIDを取得（fx-xxx-dateStr形式から）
-            const originalId = f.id.split('-')[1];
-            if (leaveOverrideFixedIds.includes(originalId)) {
-                return false;
-            }
-            // 同じ日・同じ固定シフトから交代された通常シフトがあるか確認
-            return !dayShifts.some(s =>
-                s.swapHistory &&
-                s.startHour === f.startHour &&
-                s.endHour === f.endHour &&
-                s.swapHistory.previousName === f.name
-            );
-        });
-
-        const prevDow = (dayOfWeek + 6) % 7;
-        // 有給による上書きを夜勤継続分にも適用
-        const leaveOverrideFixedIdsForOvernight = shiftsOn(prevStr)
-            .filter(s => s.isLeaveOverride && s.fixedShiftOverride)
-            .map(s => s.fixedShiftOverride);
-
-        // 前日の単日上書きデータを取得
-        const prevDayOverrides = overridesOn(prevStr);
-            
-        const fixedOvernight = state.fixedShifts.filter(f => {
-            // 曜日・夜勤チェック
-            // 前日がイベント日の場合は固定夜勤継続も停止
-            const prevSpecialEvent = getSpecialEvent(prevStr);
-            if (prevSpecialEvent && prevSpecialEvent.suppressFixed !== false) return false;
-            if (f.dayOfWeek !== prevDow) return false;
-            // 有効期間チェック（前日の日付でチェック）
-            if (f.startDate && prevStr < f.startDate) return false;
-            if (f.endDate && prevStr > f.endDate) return false;
-            // 単日上書きを考慮した実効の夜勤フラグで判定
-            // （上書きで夜勤化した日は継続を出し、夜勤解除・休日化した日は出さない）
-            const override = prevDayOverrides.find(o => o.fixedShiftId === f.id);
-            return override ? (!override.isDayOff && !!override.overnight) : !!f.overnight;
-        }).map(f => {
-            // 単日上書きがあるか確認
-            const override = prevDayOverrides.find(o => o.fixedShiftId === f.id);
-            // 休日上書きの場合は夜勤継続なし
-            if (override && override.isDayOff) return null;
-            if (override && override.overnight) {
-                return {
-                    ...f,
-                    ...override,
-                    id: `fxo-${f.id}-${dateStr}`,
-                    date: dateStr,
-                    startHour: 0,
-                    endHour: override.endHour,
-                    isFixed: true,
-                    isOvernightContinuation: true,
-                    hasOverride: true,
-                    overrideId: override.id
-                };
-            }
-            return {
-                ...f, id: `fxo-${f.id}-${dateStr}`, date: dateStr, startHour: 0, endHour: f.endHour, isFixed: true, isOvernightContinuation: true
-            };
-        }).filter(f => {
-            if (!f) return false;
-            const originalId = f.id.split('-')[1];
-            if (leaveOverrideFixedIdsForOvernight.includes(originalId)) return false;
-            // 前日に交代済みの通常シフトがある場合は旧担当の継続バーを出さない
-            const orig = state.fixedShifts.find(x => x.id === originalId);
-            const swappedPrev = orig && shiftsOn(prevStr).some(s =>
-                s.swapHistory &&
-                s.swapHistory.previousName === orig.name &&
-                s.startHour === orig.startHour &&
-                s.endHour === orig.endHour
-            );
-            return !swappedPrev;
-        });
-
-        // 通常シフトからhiddenフラグのものを除外
-        const visibleDayShifts = dayShifts.filter(s => !s.hidden && !s.isLeaveOverride);
-        const visibleOvernight = overnight.filter(s => !s.hidden && !s.isLeaveOverride);
-
-        const all = [...visibleDayShifts, ...visibleOvernight, ...fixed, ...fixedOvernight];
-
-        // 指定日を起点とする承認済みの休日・有給があるか判定
-        const isOffOnDate = (name, d) => {
-            const covers = (r) => {
-                if (r.status !== 'approved') return false;
-                if (r.name !== name) return false;
-                if (r.halfDayType) return false; // 半休は除外対象外
-                if (!(d >= r.startDate && d <= r.endDate)) return false;
-
-                // shiftTimesがある場合は、該当日のデータが存在するかチェック（最優先）
-                if (r.shiftTimes && Object.keys(r.shiftTimes).length > 0) {
-                    return !!r.shiftTimes[d];
-                }
-                // selectedShiftsがある場合は、該当日のシフトが存在するかチェック
-                if (r.selectedShifts && r.selectedShifts.length > 0) {
-                    return r.selectedShifts.some(s => s.date === d);
-                }
-                // どちらもない場合は従来の期間ベースの除外
-                return true;
-            };
-            return approvedHolidays.some(covers) || approvedLeaves.some(covers);
-        };
-
-        // 全日休み・有給の担当者のシフトを除外したリスト
-        // 夜勤の翌日継続バーは前日開始のシフトなので、前日を起点日として判定する
-        const filteredAll = all.filter(s => {
-            const originDate = s.isOvernightContinuation ? prevStr : dateStr;
-            return !isOffOnDate(s.name, originDate);
-        });
+        // シフト収集（合成の中身は collectDayShifts に集約）
+        const filteredAll = collectDayShifts(dateStr, shiftIndex);
 
         const levels = calculateShiftLevels(filteredAll);
         const maxLvl = Math.max(0, ...Object.values(levels));
@@ -4736,7 +4759,7 @@ function renderAdminPanel() {
     c.innerHTML = '';
     
     // トレンドレポートタブの場合はmax-heightを解除
-    if (state.activeAdminTab === 'trendReports' || state.activeAdminTab === 'newProductReport' || state.activeAdminTab === 'productResearch') {
+    if (state.activeAdminTab === 'trendReports' || state.activeAdminTab === 'newProductReport' || state.activeAdminTab === 'productResearch' || state.activeAdminTab === 'laborCost') {
         c.classList.add('trend-reports-content');
     } else {
         c.classList.remove('trend-reports-content');
@@ -4871,6 +4894,8 @@ function renderAdminPanel() {
     } else if (state.activeAdminTab === 'specialEvents') {
         // 臨時シフト管理
         renderSpecialEventManagement(c);
+    } else if (state.activeAdminTab === 'laborCost') {
+        renderLaborCostAdmin(c);
     } else if (state.activeAdminTab === 'fixedShiftManage') {
         // 固定シフト管理
         renderFixedShiftManagement(c);
@@ -13088,4 +13113,436 @@ function submitSalesPhotoViewers(event, form) {
         console.error('閲覧者名簿の保存に失敗:', err);
         showToast('保存に失敗しました。通信状態を確認して、もう一度お試しください。', 'error');
     });
+}
+
+
+// ========================================
+// 人件費集計（店長専用）
+// ----------------------------------------
+// - シフト表の予定（固定シフト・単日上書き・交代・承認済みの休日／有給／半休を反映）から、
+//   日ごとの人件費を計算する。打刻の実績ではない
+// - 時給データは wages/{従業員id} に置く。読めるのは店長（AUTO_ADMIN_STAFF_IDS）だけで、
+//   画面で隠すだけでなく firebase_rules.json の wages でも守っている。
+//   PIN で管理者モードに入っただけの人には見えない
+// - 従業員データ（employees）は全員が読めるので、時給をそちらに足してはいけない
+// - 常時購読はしない。タブを開いた時に1回読み、保存は変更した人のぶんだけ書く
+// - 夜勤は開始日の人件費に入れる（休憩と8時間超の判定を1勤務単位で行うため）
+// ========================================
+const LABOR_NIGHT_RATE = 0.25;        // 深夜（22時〜翌5時）の割増率
+const LABOR_OVERTIME_RATE = 0.25;     // 残業の割増率
+const LABOR_OVERTIME_AFTER_MIN = 480; // 1日の実働がこの分数を超えたぶんが残業
+const LABOR_BREAK_FROM_MIN = 360;     // 勤務がこの分数を超えたら休憩を引く
+const LABOR_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
+
+let laborWages = null;      // { 従業員id: { type, amount, breakMinutes } }。未読み込みは null
+let laborWagesLoading = false;
+let laborMonth = null;      // { year, month }（month は 0〜11）
+let laborOpenDate = '';     // 内訳を開いている日
+
+function isLaborCostManager() {
+    return AUTO_ADMIN_STAFF_IDS.includes(getCurrentStaffId() || '');
+}
+
+// ログイン確定後に呼ぶ。店長の時だけ管理者メニューに「人件費」を出す
+function applyLaborCostAccess() {
+    const btn = document.getElementById('laborCostTabBtn');
+    if (btn) btn.style.display = isLaborCostManager() ? '' : 'none';
+}
+
+// ログアウト時の後始末。次にログインした人へ時給を残さない
+function resetLaborCost() {
+    laborWages = null;
+    laborWagesLoading = false;
+    laborOpenDate = '';
+    const btn = document.getElementById('laborCostTabBtn');
+    if (btn) { btn.style.display = 'none'; btn.classList.remove('active'); }
+    if (state.activeAdminTab === 'laborCost') {
+        state.activeAdminTab = 'shiftChanges';
+        const first = document.querySelector('.admin-tab[data-tab="shiftChanges"]');
+        if (first) first.classList.add('active');
+    }
+}
+
+// ---- 計算（画面に触らない） ----
+
+function laborOverlap(a, b, c, d) {
+    return Math.max(0, Math.min(b, d) - Math.max(a, c));
+}
+
+// 深夜帯にかかる分数。区間は開始日0時からの分で、翌日ぶんは1440以上になる
+function laborNightMinutes(start, end) {
+    return laborOverlap(start, end, 0, 300)        // 当日 0時〜5時
+        + laborOverlap(start, end, 1320, 1740)     // 当日22時〜翌5時
+        + laborOverlap(start, end, 2760, 3180);    // 翌日22時〜
+}
+
+// 法定の休憩: 6時間を超えたら45分、休憩45分を引いても実働が8時間を超える長さなら60分
+function laborLegalBreak(spanMin) {
+    if (spanMin <= LABOR_BREAK_FROM_MIN) return 0;
+    if (spanMin - 45 <= 480) return 45;
+    return 60;
+}
+
+// 1人の1日ぶん。span は拘束時間、breakMinutes が null なら法定どおり。
+// 従業員ごとの休憩の指定は、6時間を超える勤務にだけ使う。
+// 休憩を取った時刻は分からないので、日中と深夜に同じ割合で引く
+function calcLaborDay(spanMin, nightSpanMin, breakMinutes) {
+    let breakMin = 0;
+    if (spanMin > LABOR_BREAK_FROM_MIN) {
+        breakMin = (breakMinutes == null) ? laborLegalBreak(spanMin) : breakMinutes;
+    }
+    breakMin = Math.max(0, Math.min(breakMin, spanMin));
+    const workMin = spanMin - breakMin;
+    const nightMin = spanMin > 0 ? nightSpanMin * (workMin / spanMin) : 0;
+    const overtimeMin = Math.max(0, workMin - LABOR_OVERTIME_AFTER_MIN);
+    return { spanMin, breakMin, workMin, nightMin, overtimeMin };
+}
+
+function calcHourlyCost(day, hourly) {
+    const paidMin = day.workMin + day.nightMin * LABOR_NIGHT_RATE + day.overtimeMin * LABOR_OVERTIME_RATE;
+    return Math.round(hourly * paidMin / 60);
+}
+
+// その日に始まる勤務を、名前ごとの区間（分）にまとめる。
+// 夜勤の翌日継続分と休日上書きは除き、承認済みの半休の時間帯を差し引く
+function laborWorkOnDate(dateStr, index) {
+    const byName = new Map();
+    const halfOffs = index.approvedHolidays.filter(h => h.halfDayType && h.startDate === dateStr);
+    collectDayShifts(dateStr, index).forEach(s => {
+        if (s.isOvernightContinuation || s.isDayOff) return;
+        const start = Math.round(Number(s.startHour) * 60);
+        let end = Math.round(Number(s.endHour) * 60);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) return;
+        if (s.overnight || end < start) end += 1440;
+        if (end <= start) return;
+        let parts = [[start, end]];
+        halfOffs.filter(h => h.name === s.name).forEach(h => {
+            const offStart = Number(h.startHour) * 60;
+            const offEnd = Number(h.endHour) * 60;
+            if (!(offEnd > offStart)) return;
+            parts = parts.flatMap(([a, b]) => {
+                if (offEnd <= a || offStart >= b) return [[a, b]];
+                const rest = [];
+                if (offStart > a) rest.push([a, offStart]);
+                if (offEnd < b) rest.push([offEnd, b]);
+                return rest;
+            });
+        });
+        if (parts.length === 0) return;
+        if (!byName.has(s.name)) byName.set(s.name, []);
+        byName.get(s.name).push(...parts);
+    });
+    return byName;
+}
+
+// 1か月ぶんを計算する。month は 0〜11
+function calcMonthLabor(year, month, wages, employees, index) {
+    const lastDay = new Date(year, month + 1, 0).getDate();
+    const empByName = new Map();
+    employees.forEach(e => { if (!empByName.has(e.name)) empByName.set(e.name, e); });
+
+    const days = [];
+    const unregistered = new Set();
+    const excluded = new Set();
+    const monthlyEntries = new Map(); // 名前 → その月の出勤日の明細
+
+    for (let d = 1; d <= lastDay; d++) {
+        const dateStr = formatDate(new Date(year, month, d));
+        const entries = [];
+        laborWorkOnDate(dateStr, index).forEach((parts, name) => {
+            const emp = empByName.get(name);
+            const wage = (emp && wages[emp.id]) || null;
+            if (wage && wage.type === 'excluded') { excluded.add(name); return; }
+            const span = parts.reduce((sum, [a, b]) => sum + (b - a), 0);
+            const night = parts.reduce((sum, [a, b]) => sum + laborNightMinutes(a, b), 0);
+            const breakMinutes = (wage && Number.isFinite(wage.breakMinutes)) ? wage.breakMinutes : null;
+            const entry = { name, ...calcLaborDay(span, night, breakMinutes), cost: 0, type: 'none' };
+            if (wage && wage.type === 'monthly' && wage.amount > 0) {
+                entry.type = 'monthly';
+                entry.overtimeMin = 0;
+                if (!monthlyEntries.has(name)) monthlyEntries.set(name, { amount: wage.amount, list: [] });
+                monthlyEntries.get(name).list.push(entry);
+            } else if (wage && wage.type === 'hourly' && wage.amount > 0) {
+                entry.type = 'hourly';
+                entry.cost = calcHourlyCost(entry, wage.amount);
+            } else {
+                unregistered.add(name);
+            }
+            entries.push(entry);
+        });
+        entries.sort((a, b) => a.name.localeCompare(b.name, 'ja'));
+        days.push({ date: dateStr, entries });
+    }
+
+    // 月給は出勤日に均等に割り、端数は最後の出勤日に寄せて月合計を月給に一致させる
+    monthlyEntries.forEach(({ amount, list }) => {
+        const per = Math.floor(amount / list.length);
+        list.forEach(e => { e.cost = per; });
+        list[list.length - 1].cost = amount - per * (list.length - 1);
+    });
+
+    // 月給なのに今月シフトが1本も無い人（計上0円になる）
+    const monthlyNoShift = employees
+        .filter(e => wages[e.id] && wages[e.id].type === 'monthly' && wages[e.id].amount > 0 && !monthlyEntries.has(e.name))
+        .map(e => e.name);
+
+    let totalCost = 0;
+    let totalWorkMin = 0;
+    days.forEach(day => {
+        day.cost = day.entries.reduce((sum, e) => sum + e.cost, 0);
+        day.workMin = day.entries.reduce((sum, e) => sum + e.workMin, 0);
+        totalCost += day.cost;
+        totalWorkMin += day.workMin;
+    });
+
+    return {
+        days, totalCost, totalWorkMin,
+        unregistered: [...unregistered], excluded: [...excluded], monthlyNoShift
+    };
+}
+
+// ---- 画面 ----
+
+function laborYen(n) {
+    return '¥' + Math.round(n).toLocaleString('ja-JP');
+}
+
+function laborDuration(min) {
+    const m = Math.round(min);
+    if (m <= 0) return '—';
+    const h = Math.floor(m / 60);
+    const rest = m % 60;
+    if (h === 0) return `${rest}分`;
+    return rest ? `${h}時間${rest}分` : `${h}時間`;
+}
+
+function laborShiftMonth(delta) {
+    if (!laborMonth) return;
+    const d = new Date(laborMonth.year, laborMonth.month + delta, 1);
+    laborMonth = { year: d.getFullYear(), month: d.getMonth() };
+    laborOpenDate = '';
+    renderAdminPanel();
+}
+
+function laborThisMonth() {
+    const now = new Date();
+    laborMonth = { year: now.getFullYear(), month: now.getMonth() };
+    laborOpenDate = '';
+    renderAdminPanel();
+}
+
+function laborToggleDay(dateStr) {
+    laborOpenDate = (laborOpenDate === dateStr) ? '' : dateStr;
+    renderAdminPanel();
+}
+
+function loadLaborWages() {
+    if (laborWagesLoading || !currentUser) return;
+    laborWagesLoading = true;
+    const uid = currentUser.uid;
+    database.ref('wages').once('value')
+        .then(snap => {
+            // 読み込み中にログアウト・別ユーザーへ切り替わっていたら捨てる
+            if (!currentUser || currentUser.uid !== uid || !isLaborCostManager()) return;
+            laborWages = snap.val() || {};
+        })
+        .catch(err => {
+            console.error('時給データの読み込みに失敗:', err);
+            if (currentUser && currentUser.uid === uid) laborWages = { __error: true };
+        })
+        .then(() => {
+            laborWagesLoading = false;
+            if (state.activeAdminTab === 'laborCost') renderAdminPanel();
+        });
+}
+
+function renderLaborCostAdmin(container) {
+    if (!isLaborCostManager()) {
+        container.innerHTML = '<p class="labor-empty">人件費は店長アカウントでログインした時だけ表示されます。</p>';
+        return;
+    }
+    if (laborWages === null) {
+        container.innerHTML = '<p class="labor-empty">読み込み中...</p>';
+        loadLaborWages();
+        return;
+    }
+    if (laborWages.__error) {
+        container.innerHTML = '<p class="labor-empty">時給データを読み込めませんでした。データベースのルール（wages）が反映されているか確認してください。</p>'
+            + '<p class="labor-empty"><button class="btn btn-secondary btn-sm" onclick="laborWages = null; renderAdminPanel()">もう一度読み込む</button></p>';
+        return;
+    }
+    if (!laborMonth) {
+        const now = new Date();
+        laborMonth = { year: now.getFullYear(), month: now.getMonth() };
+    }
+
+    const result = calcMonthLabor(laborMonth.year, laborMonth.month, laborWages, state.employees, buildShiftIndex());
+    const todayStr = formatDate(new Date());
+    const workedDays = result.days.filter(d => d.entries.length > 0).length;
+    const toDate = result.days.filter(d => d.date <= todayStr).reduce((sum, d) => sum + d.cost, 0);
+    const today = result.days.find(d => d.date === todayStr);
+    const isCurrentMonth = !!today;
+
+    const warnings = [];
+    if (result.unregistered.length) {
+        warnings.push(`時給未登録 ${result.unregistered.length}人（0円で計算）: ${result.unregistered.map(spEscape).join('、')}`);
+    }
+    if (result.monthlyNoShift.length) {
+        warnings.push(`月給の人で今月シフトが無いため計上0円: ${result.monthlyNoShift.map(spEscape).join('、')}`);
+    }
+
+    let html = `
+        <div class="labor-cost">
+            <div class="labor-month-nav">
+                <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(-1)">◀ 前月</button>
+                <strong class="labor-month-label">${laborMonth.year}年${laborMonth.month + 1}月</strong>
+                <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">翌月 ▶</button>
+                <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今月</button>
+            </div>
+            <p class="labor-note">シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。週40時間超の割増・交通費・社会保険料・有給の賃金は含みません。</p>
+            ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
+            <div class="fixed-shift-summary">
+                ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}
+                <div class="summary-item"><span class="summary-label">月合計${isCurrentMonth ? '（予定込み）' : ''}</span><span class="summary-value">${laborYen(result.totalCost)}</span></div>
+                ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日までの累計</span><span class="summary-value">${laborYen(toDate)}</span></div>` : ''}
+                <div class="summary-item"><span class="summary-label">1日平均</span><span class="summary-value">${laborYen(workedDays ? result.totalCost / workedDays : 0)}</span></div>
+                <div class="summary-item"><span class="summary-label">総労働時間</span><span class="summary-value">${(result.totalWorkMin / 60).toFixed(1)}h</span></div>
+            </div>
+            <table class="labor-table">
+                <thead><tr><th>日付</th><th>人数</th><th>労働時間</th><th>人件費</th></tr></thead>
+                <tbody>
+    `;
+
+    result.days.forEach(day => {
+        const open = day.date === laborOpenDate;
+        const date = spParseDate(day.date);
+        const dow = date.getDay();
+        const rowClass = [
+            'labor-day-row',
+            day.date === todayStr ? 'is-today' : '',
+            (dow === 0 || getJapaneseHoliday(date)) ? 'is-sunday' : (dow === 6 ? 'is-saturday' : ''),
+            open ? 'is-open' : ''
+        ].filter(Boolean).join(' ');
+        html += `
+            <tr class="${rowClass}" onclick="laborToggleDay('${day.date}')">
+                <td>${open ? '▼' : '▶'} ${spDateLabel(day.date)}</td>
+                <td>${day.entries.length}人</td>
+                <td>${laborDuration(day.workMin)}</td>
+                <td class="labor-amount">${laborYen(day.cost)}</td>
+            </tr>`;
+        if (open) {
+            html += `<tr class="labor-detail-row"><td colspan="4">`;
+            if (day.entries.length === 0) {
+                html += '<p class="labor-empty">この日の勤務はありません。</p>';
+            } else {
+                html += `<table class="labor-detail-table">
+                    <thead><tr><th>名前</th><th>休憩</th><th>実働</th><th>うち深夜</th><th>うち残業</th><th>金額</th></tr></thead><tbody>`;
+                day.entries.forEach(e => {
+                    const tag = e.type === 'monthly' ? '<span class="labor-tag">月給</span>'
+                        : (e.type === 'none' ? '<span class="labor-tag warn">未登録</span>' : '');
+                    html += `<tr>
+                        <td>${spEscape(e.name)} ${tag}</td>
+                        <td>${laborDuration(e.breakMin)}</td>
+                        <td>${laborDuration(e.workMin)}</td>
+                        <td>${laborDuration(e.nightMin)}</td>
+                        <td>${laborDuration(e.overtimeMin)}</td>
+                        <td class="labor-amount">${laborYen(e.cost)}</td>
+                    </tr>`;
+                });
+                html += '</tbody></table>';
+            }
+            html += '</td></tr>';
+        }
+    });
+
+    html += `
+                </tbody>
+            </table>
+
+            <h4 class="labor-heading">時給設定</h4>
+            <p class="labor-note">休憩は空欄なら法定どおり（6時間超で45分、8時間を超える長さで60分）。分数を入れると、6時間を超える勤務でその値を引きます。「除外」の人は人件費に入りません。</p>
+            <div class="labor-wage-list">
+    `;
+
+    const sorted = [...state.employees].sort((a, b) => String(a.name).localeCompare(String(b.name), 'ja'));
+    sorted.forEach(emp => {
+        if (!LABOR_KEY_PATTERN.test(String(emp.id))) return;
+        const w = laborWages[emp.id] || {};
+        const type = ['hourly', 'monthly', 'excluded'].includes(w.type) ? w.type : 'hourly';
+        const amount = w.amount > 0 ? w.amount : '';
+        const brk = Number.isFinite(w.breakMinutes) ? w.breakMinutes : '';
+        const off = type === 'excluded' ? 'disabled' : '';
+        html += `
+            <div class="labor-wage-row" data-emp-id="${emp.id}">
+                <span class="labor-wage-name">${spEscape(emp.name)}</span>
+                <select class="labor-wage-type" onchange="laborWageTypeChanged(this)">
+                    <option value="hourly" ${type === 'hourly' ? 'selected' : ''}>時給</option>
+                    <option value="monthly" ${type === 'monthly' ? 'selected' : ''}>月給</option>
+                    <option value="excluded" ${type === 'excluded' ? 'selected' : ''}>除外</option>
+                </select>
+                <label class="labor-wage-field"><input type="number" class="labor-wage-amount" inputmode="numeric" min="0" step="1" value="${amount}" placeholder="金額" ${off}><span>円</span></label>
+                <label class="labor-wage-field"><span>休憩</span><input type="number" class="labor-wage-break" inputmode="numeric" min="0" max="480" step="5" value="${brk}" placeholder="法定" ${off}><span>分</span></label>
+            </div>`;
+    });
+
+    html += `
+            </div>
+            <div class="labor-wage-actions">
+                <button class="btn btn-primary" onclick="saveLaborWages()">💾 時給設定を保存</button>
+            </div>
+        </div>
+    `;
+
+    container.innerHTML = html;
+}
+
+function laborWageTypeChanged(select) {
+    const row = select.closest('.labor-wage-row');
+    if (!row) return;
+    const off = select.value === 'excluded';
+    row.querySelectorAll('input').forEach(input => { input.disabled = off; });
+}
+
+// 画面の入力を読み、変わった人のぶんだけ wages/{id} に書く（全件上書きはしない）
+function saveLaborWages() {
+    if (!isLaborCostManager() || !laborWages || laborWages.__error) return;
+    const updates = {};
+    const next = {};
+    let invalid = '';
+    document.querySelectorAll('.labor-wage-row').forEach(row => {
+        const id = row.dataset.empId;
+        if (!LABOR_KEY_PATTERN.test(id || '')) return;
+        const name = row.querySelector('.labor-wage-name').textContent;
+        const type = row.querySelector('.labor-wage-type').value;
+        const amountText = row.querySelector('.labor-wage-amount').value.trim();
+        const breakText = row.querySelector('.labor-wage-break').value.trim();
+        const amount = amountText === '' ? 0 : Number(amountText);
+        const breakMinutes = breakText === '' ? null : Number(breakText);
+        if (!Number.isFinite(amount) || amount < 0 || amount > 100000000) { invalid = invalid || `${name}さんの金額`; return; }
+        if (breakMinutes !== null && (!Number.isInteger(breakMinutes) || breakMinutes < 0 || breakMinutes > 480)) { invalid = invalid || `${name}さんの休憩`; return; }
+        const old = laborWages[id] || {};
+        const oldType = ['hourly', 'monthly', 'excluded'].includes(old.type) ? old.type : 'hourly';
+        const oldBreak = Number.isFinite(old.breakMinutes) ? old.breakMinutes : null;
+        const data = type === 'excluded'
+            // 除外にした人は、戻した時のために以前の金額と休憩を残す
+            ? { type, amount: old.amount > 0 ? old.amount : 0, breakMinutes: oldBreak }
+            : { type, amount: Math.round(amount), breakMinutes };
+        if (data.type === oldType && data.amount === (old.amount > 0 ? old.amount : 0) && data.breakMinutes === oldBreak) return;
+        data.updatedAt = new Date().toISOString();
+        updates[id] = data;
+        next[id] = data;
+    });
+    if (invalid) { showToast(`${invalid}を確認してください`, 'error'); return; }
+    if (Object.keys(updates).length === 0) { showToast('変更はありません'); return; }
+    database.ref('wages').update(updates)
+        .then(() => {
+            if (!laborWages || laborWages.__error) return;
+            Object.assign(laborWages, next);
+            showToast('時給設定を保存しました');
+            if (state.activeAdminTab === 'laborCost') renderAdminPanel();
+        })
+        .catch(err => {
+            console.error('時給設定の保存に失敗:', err);
+            showToast('保存できませんでした', 'error');
+        });
 }

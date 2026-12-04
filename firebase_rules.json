@@ -117,6 +117,10 @@
       ".read": "auth != null && (auth.token.email === '392@staff.local' || root.child('salesPhotoViewers/' + auth.uid).val() === true)",
       ".write": "auth != null && (auth.token.email === '392@staff.local' || root.child('salesPhotoViewers/' + auth.uid).val() === true)"
     },
+    "wages": {
+      ".read": "auth != null && auth.token.email === '392@staff.local' && (root.child('users/' + auth.uid + '/status').val() === 'approved' || (root.child('users/' + auth.uid).exists() && !root.child('users/' + auth.uid + '/status').exists()))",
+      ".write": "auth != null && auth.token.email === '392@staff.local' && (root.child('users/' + auth.uid + '/status').val() === 'approved' || (root.child('users/' + auth.uid).exists() && !root.child('users/' + auth.uid + '/status').exists()))"
+    },
     "$other": {
       ".read": false,
       ".write": false
