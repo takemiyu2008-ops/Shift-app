@@ -13132,11 +13132,12 @@ const LABOR_NIGHT_RATE = 0.25;        // 深夜（22時〜翌5時）の割増率
 const LABOR_OVERTIME_RATE = 0.25;     // 残業の割増率
 const LABOR_OVERTIME_AFTER_MIN = 480; // 1日の実働がこの分数を超えたぶんが残業
 const LABOR_BREAK_FROM_MIN = 360;     // 勤務がこの分数を超えたら休憩を引く
+const LABOR_PERIOD_START_DAY = 16;    // 集計期間は毎月この日から翌月の前日まで（15日締め）
 const LABOR_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 let laborWages = null;      // { 従業員id: { type, amount, breakMinutes } }。未読み込みは null
 let laborWagesLoading = false;
-let laborMonth = null;      // { year, month }（month は 0〜11）
+let laborMonth = null;      // 表示中の期間が始まる月 { year, month }（month は 0〜11）。期間はその月の16日〜翌月15日
 let laborOpenDate = '';     // 内訳を開いている日
 
 function isLaborCostManager() {
@@ -13267,9 +13268,8 @@ function laborLeaveOnDate(dateStr, index) {
     return { byName, unknown };
 }
 
-// 1か月ぶんを計算する。month は 0〜11
-function calcMonthLabor(year, month, wages, employees, index) {
-    const lastDay = new Date(year, month + 1, 0).getDate();
+// 集計期間（開始日〜終了日の両端を含む）を計算する。月給はこの期間の出勤日に割り振る
+function calcPeriodLabor(startDate, endDate, wages, employees, index) {
     const empByName = new Map();
     employees.forEach(e => { if (!empByName.has(e.name)) empByName.set(e.name, e); });
 
@@ -13279,8 +13279,8 @@ function calcMonthLabor(year, month, wages, employees, index) {
     const leaveUnknown = new Set();
     const monthlyEntries = new Map(); // 名前 → その月の出勤日・有給日の明細
 
-    for (let d = 1; d <= lastDay; d++) {
-        const dateStr = formatDate(new Date(year, month, d));
+    for (let cur = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate()); cur <= endDate; cur.setDate(cur.getDate() + 1)) {
+        const dateStr = formatDate(cur);
         const entries = [];
         const addEntry = (parts, name, isLeave) => {
             const emp = empByName.get(name);
@@ -13322,7 +13322,7 @@ function calcMonthLabor(year, month, wages, employees, index) {
         list[list.length - 1].cost = amount - per * (list.length - 1);
     });
 
-    // 月給なのに今月シフトが1本も無い人（計上0円になる）
+    // 月給なのにこの期間にシフトが1本も無い人（計上0円になる）
     const monthlyNoShift = employees
         .filter(e => wages[e.id] && wages[e.id].type === 'monthly' && wages[e.id].amount > 0 && !monthlyEntries.has(e.name))
         .map(e => e.name);
@@ -13368,9 +13368,22 @@ function laborShiftMonth(delta) {
     renderAdminPanel();
 }
 
-function laborThisMonth() {
+// 今日を含む期間が始まる月。15日までは前月16日からの期間に入る
+function laborCurrentPeriodMonth() {
     const now = new Date();
-    laborMonth = { year: now.getFullYear(), month: now.getMonth() };
+    const d = new Date(now.getFullYear(), now.getMonth() - (now.getDate() < LABOR_PERIOD_START_DAY ? 1 : 0), 1);
+    return { year: d.getFullYear(), month: d.getMonth() };
+}
+
+function laborPeriodRange(m) {
+    return {
+        start: new Date(m.year, m.month, LABOR_PERIOD_START_DAY),
+        end: new Date(m.year, m.month + 1, LABOR_PERIOD_START_DAY - 1)
+    };
+}
+
+function laborThisMonth() {
+    laborMonth = laborCurrentPeriodMonth();
     laborOpenDate = '';
     renderAdminPanel();
 }
@@ -13415,12 +13428,12 @@ function renderLaborCostAdmin(container) {
             + '<p class="labor-empty"><button class="btn btn-secondary btn-sm" onclick="laborWages = null; renderAdminPanel()">もう一度読み込む</button></p>';
         return;
     }
-    if (!laborMonth) {
-        const now = new Date();
-        laborMonth = { year: now.getFullYear(), month: now.getMonth() };
-    }
+    if (!laborMonth) laborMonth = laborCurrentPeriodMonth();
 
-    const result = calcMonthLabor(laborMonth.year, laborMonth.month, laborWages, state.employees, buildShiftIndex());
+    const period = laborPeriodRange(laborMonth);
+    const periodLabel = `${period.start.getFullYear()}年${period.start.getMonth() + 1}月${period.start.getDate()}日〜`
+        + `${period.end.getFullYear() !== period.start.getFullYear() ? period.end.getFullYear() + '年' : ''}${period.end.getMonth() + 1}月${period.end.getDate()}日`;
+    const result = calcPeriodLabor(period.start, period.end, laborWages, state.employees, buildShiftIndex());
     const todayStr = formatDate(new Date());
     const workedDays = result.days.filter(d => d.entries.length > 0).length;
     const toDate = result.days.filter(d => d.date <= todayStr).reduce((sum, d) => sum + d.cost, 0);
@@ -13432,7 +13445,7 @@ function renderLaborCostAdmin(container) {
         warnings.push(`時給未登録 ${result.unregistered.length}人（0円で計算）: ${result.unregistered.map(spEscape).join('、')}`);
     }
     if (result.monthlyNoShift.length) {
-        warnings.push(`月給の人で今月シフトが無いため計上0円: ${result.monthlyNoShift.map(spEscape).join('、')}`);
+        warnings.push(`月給の人でこの期間にシフトが無いため計上0円: ${result.monthlyNoShift.map(spEscape).join('、')}`);
     }
 
     if (result.leaveUnknown.length) {
@@ -13442,16 +13455,16 @@ function renderLaborCostAdmin(container) {
     let html = `
         <div class="labor-cost">
             <div class="labor-month-nav">
-                <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(-1)">◀ 前月</button>
-                <strong class="labor-month-label">${laborMonth.year}年${laborMonth.month + 1}月</strong>
-                <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">翌月 ▶</button>
-                <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今月</button>
+                <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(-1)">◀ 前の期間</button>
+                <strong class="labor-month-label">${periodLabel}</strong>
+                <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">次の期間 ▶</button>
+                <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今の期間</button>
             </div>
-            <p class="labor-note">シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。</p>
+            <p class="labor-note">毎月16日〜翌月15日締めで集計します。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。</p>
             ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
-            <div class="fixed-shift-summary">
+            <div class="fixed-shift-summary labor-summary">
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}
-                <div class="summary-item"><span class="summary-label">月合計${isCurrentMonth ? '（予定込み）' : ''}</span><span class="summary-value">${laborYen(result.totalCost)}</span></div>
+                <div class="summary-item"><span class="summary-label">期間合計${isCurrentMonth ? '（予定込み）' : ''}</span><span class="summary-value">${laborYen(result.totalCost)}</span></div>
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日までの累計</span><span class="summary-value">${laborYen(toDate)}</span></div>` : ''}
                 <div class="summary-item"><span class="summary-label">1日平均</span><span class="summary-value">${laborYen(workedDays ? result.totalCost / workedDays : 0)}</span></div>
                 <div class="summary-item"><span class="summary-label">総労働時間</span><span class="summary-value">${(result.totalWorkMin / 60).toFixed(1)}h</span></div>
