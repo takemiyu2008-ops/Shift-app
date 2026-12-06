@@ -1202,6 +1202,12 @@ function loadData() {
     dataRefKeys.forEach(key => {
         database.ref(key).on('value', snap => {
             const data = snap.val();
+            if (shiftDraftActive && SHIFT_DRAFT_KEYS.includes(key)) {
+                // 下書き表示中は、本番の最新を画面には出さず控えておく（反映時の突き合わせと差額の計算に使う）
+                shiftDraftLive[key] = data ? Object.values(data) : [];
+                scheduleRender(['main', 'adminPanel']);
+                return;
+            }
             state[key] = data ? Object.values(data) : [];
             if (key === 'employees') updateEmployeeSelects();
             // キーに応じて必要な画面だけ再描画を予約する
@@ -1265,6 +1271,11 @@ function saveToFirebase(key, data) {
         console.warn(`${key} が未読み込みのため保存を中止しました`);
         alert('データの読み込みが完了していないため保存できませんでした。もう一度お試しください。');
         return;
+    }
+    // 下書きモード中のシフトの保存は、本番ではなく下書きに書く
+    if (shiftDraftActive) {
+        const queued = shiftDraftQueueSave(key, data);
+        if (queued) return queued;
     }
     const ref = database.ref(key);
     // 権限エラー等で書き込めなかった時は必ず知らせる（成功表示のまま気づけないのを防ぐ）
@@ -1706,6 +1717,8 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
     const shiftIndex = buildShiftIndex();
     const { approvedLeaves, approvedHolidays } = shiftIndex;
     const laborCache = new Map(); // 人件費の期間計算を、この描画のあいだ使い回す
+    const laborLiveCache = { index: null, days: new Map() }; // 下書き表示中の、本番の人件費
+    renderShiftDraftBar();
 
     for (let i = 0; i < 7; i++) {
         const date = new Date(state.currentWeekStart);
@@ -1776,7 +1789,14 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
         if (laborDay) {
             labelHTML += `<div class="labor-day-mark" title="人件費（概算）と、売上に対する割合">`
                 + `<span class="labor-day-cost">${laborYen(laborDay.cost)}</span>`
-                + `<span class="labor-day-ratio${laborDay.sales ? '' : ' is-empty'}">${laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '売上未入力'}</span></div>`;
+                + `<span class="labor-day-ratio${laborDay.sales ? '' : ' is-empty'}">${laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '売上未入力'}</span>`;
+            // 下書き表示中は、本番との差額も出す
+            const liveCost = shiftDraftLiveCost(dateStr, laborLiveCache);
+            if (liveCost !== null && Math.round(liveCost) !== Math.round(laborDay.cost)) {
+                const diff = laborDay.cost - liveCost;
+                labelHTML += `<span class="shift-draft-diff ${diff < 0 ? 'down' : 'up'}">${diff < 0 ? '▼' : '▲'}${laborYen(Math.abs(diff))}</span>`;
+            }
+            labelHTML += '</div>';
         }
 
         // 臨時シフト（特別イベント日）表示
@@ -2409,6 +2429,9 @@ function showShiftPopover(s, event, barElement = null) {
         timeStr = `${formatTime(displayShift.startHour)} 〜 ${formatTime(displayShift.endHour)}`;
     }
     document.getElementById('popoverTime').textContent = timeStr;
+
+    // 時給とこの日の給与（店長と担当者が管理者モードの時だけ）
+    laborFillPopover(displayShift.name, s);
 
     // タイプ表示
     document.getElementById('popoverOvernightRow').style.display =
@@ -4461,7 +4484,7 @@ function goToThisWeek() { state.currentWeekStart = getWeekStart(new Date()); ren
 function showPinModal() { document.getElementById('adminPin').value = ''; document.getElementById('pinError').style.display = 'none'; openModal(document.getElementById('pinModalOverlay')); }
 function verifyPin(p) { return p === CONFIG.ADMIN_PIN; }
 function switchToAdmin() { state.isAdmin = true; document.getElementById('roleToggle').classList.add('admin'); document.getElementById('roleText').textContent = '管理者'; document.querySelector('.role-icon').textContent = '👑'; document.getElementById('adminPanel').style.display = 'block'; renderAdminPanel(); updateMessageBar(); laborRefreshGantt(); }
-function switchToStaff() { state.isAdmin = false; document.getElementById('roleToggle').classList.remove('admin'); document.getElementById('roleText').textContent = 'スタッフ'; document.querySelector('.role-icon').textContent = '👤'; document.getElementById('adminPanel').style.display = 'none'; updateMessageBar(); laborRefreshGantt(); }
+function switchToStaff() { state.isAdmin = false; document.getElementById('roleToggle').classList.remove('admin'); document.getElementById('roleText').textContent = 'スタッフ'; document.querySelector('.role-icon').textContent = '👤'; document.getElementById('adminPanel').style.display = 'none'; updateMessageBar(); shiftDraftLeave(); laborRefreshGantt(); }
 function toggleRole() { state.isAdmin ? switchToStaff() : showPinModal(); }
 
 // 管理者タブの通知バッジ更新
@@ -13176,12 +13199,62 @@ function applyLaborCostAccess() {
     if (isLaborCostManager()) {
         if (laborWages === null) loadLaborWages();
         if (laborSales === null) startLaborSalesWatch();
+        startShiftDraftWatch();
     }
 }
 
 // シフト表（ガントチャート）の人件費表示を描き直す。店長と担当者の時だけ
 function laborRefreshGantt() {
     if (isLaborCostManager()) scheduleRender(['main']);
+}
+
+// シフトをタップした時の詳細に、その人の賃金とその日の給与を出す。
+// 見せられない時（権限なし・スタッフ表示・時給未読み込み）は行ごと隠す
+function laborFillPopover(name, s) {
+    const wageRow = document.getElementById('popoverWageRow');
+    const payRow = document.getElementById('popoverPayRow');
+    if (!wageRow || !payRow) return;
+    wageRow.style.display = 'none';
+    payRow.style.display = 'none';
+    try {
+        if (!state.isAdmin || !isLaborCostManager() || !laborWages || laborWages.__error || !name) return;
+        const emp = state.employees.find(e => e.name === name);
+        const wage = (emp && laborWages[emp.id]) || null;
+        let wageText = '未登録';
+        if (wage && wage.type === 'excluded') wageText = '除外（人件費に入れない）';
+        else if (wage && wage.type === 'monthly' && wage.amount > 0) wageText = `月給 ${laborYen(wage.amount)}`;
+        else if (wage && wage.amount > 0) wageText = `時給 ${laborYen(wage.amount)}`;
+        if (wage && wage.type !== 'excluded' && wage.transport > 0) wageText += ` ＋ 交通費 ${laborYen(wage.transport)}/回`;
+        document.getElementById('popoverWage').textContent = wageText;
+        wageRow.style.display = 'flex';
+        if (s.isDayOff || !s.date || (wage && wage.type === 'excluded')) return;
+
+        // 夜勤は開始日に計上しているので、翌日に続くバーは前日のぶんを見る
+        let dateStr = s.date;
+        if (s.isOvernightContinuation) {
+            const d = spParseDate(dateStr);
+            d.setDate(d.getDate() - 1);
+            dateStr = formatDate(d);
+        }
+        const d = spParseDate(dateStr);
+        const back = (laborPeriodMode === 'payroll' && d.getDate() < LABOR_PERIOD_START_DAY) ? 1 : 0;
+        const first = new Date(d.getFullYear(), d.getMonth() - back, 1);
+        const range = laborPeriodRange({ year: first.getFullYear(), month: first.getMonth() });
+        const result = calcPeriodLabor(range.start, range.end, laborWages, state.employees, buildShiftIndex());
+        const day = result.days.find(x => x.date === dateStr);
+        const entry = day && day.entries.find(e => e.name === name && !e.leave && !e.fixed);
+        if (!entry) return;
+        const parts = [`実働 ${laborDuration(entry.workMin)}`];
+        if (entry.breakMin > 0) parts.push(`休憩 ${laborDuration(entry.breakMin)}`);
+        if (entry.nightMin > 0) parts.push(`深夜 ${laborDuration(entry.nightMin)}`);
+        if (entry.overtimeMin > 0) parts.push(`残業 ${laborDuration(entry.overtimeMin)}`);
+        if (entry.transport > 0) parts.push(`交通費 ${laborYen(entry.transport)}`);
+        const note = entry.type === 'monthly' ? '（月給の日割り）' : (s.isOvernightContinuation ? '（前日開始の夜勤ぶん）' : '');
+        document.getElementById('popoverPay').textContent = `${laborYen(entry.cost + entry.transport)}${note} ／ ${parts.join('・')}`;
+        payRow.style.display = 'flex';
+    } catch (err) {
+        console.error('シフト詳細の賃金表示に失敗:', err);
+    }
 }
 
 // シフト表の日付の下に出す、その日の人件費と売上。出せない時は null。
@@ -13216,6 +13289,7 @@ function resetLaborCost() {
     if (laborSalesRef) { laborSalesRef.off(); laborSalesRef = null; }
     laborSales = null;
     laborPeriodMode = 'calendar';
+    resetShiftDraft();
     const btn = document.getElementById('laborCostTabBtn');
     if (btn) { btn.style.display = 'none'; btn.classList.remove('active'); }
     if (state.activeAdminTab === 'laborCost') {
@@ -13862,6 +13936,360 @@ function renderLaborCostAdmin(container) {
             laborRefreshSalesView();
         }
     }
+}
+
+// ========================================
+// シフト削減の下書き（店長と担当者専用）
+// ----------------------------------------
+// - 本番のシフト（shifts / fixedShifts / shiftOverrides）を写した「下書き」を shiftDraft に置き、
+//   下書きモード中はいつものシフト表の操作がそのまま下書きだけを書き換える
+// - 仕組み: 下書きモード中は state の3キーを下書きの中身に差し替え、本番の最新は shiftDraftLive に受ける。
+//   saveToFirebase は shiftDraftQueueSave に回り、本番へは書かない
+// - 申請の承認など、シフトと一緒に本番の別データを書き換える操作は下書き中は通さない
+//   （下書きを捨てた時に「承認済みなのにシフトが変わっていない」状態になるのを防ぐ）
+// - 反映は、下書きを作った時点（base）から変えたレコードだけを本番に書く。全件上書きはしない
+// - 読み書きできるのは LABOR_COST_STAFF_IDS の人だけ（firebase_rules.json の shiftDraft / shiftDraftUndo）
+// ========================================
+const SHIFT_DRAFT_KEYS = ['shifts', 'fixedShifts', 'shiftOverrides'];
+// 下書き中に本番へ書かせないキー（シフトの変更と組になって動く申請まわり）
+const SHIFT_DRAFT_BLOCKED_KEYS = ['changeRequests', 'leaveRequests', 'holidayRequests', 'swapRequests', 'specialEvents'];
+
+let shiftDraftRemote;          // undefined = 未読み込み、null = 下書きなし、{ meta, base, data } = 下書きあり
+let shiftDraftUndo = null;     // 直前の反映を取り消すための記録
+let shiftDraftRefs = null;     // 購読。ログアウトで外す
+let shiftDraftActive = false;  // この端末が下書きを表示中か
+let shiftDraftLive = null;     // 下書き表示中の、本番の最新 { キー: 配列 }
+let shiftDraftBatch = null;    // 同じ操作の中で出た保存をまとめる
+
+function shiftDraftToMap(list) {
+    const map = {};
+    (list || []).forEach(item => { if (item && item.id != null) map[item.id] = item; });
+    return JSON.parse(JSON.stringify(map));
+}
+
+function shiftDraftList(map) {
+    return map ? Object.values(JSON.parse(JSON.stringify(map))) : [];
+}
+
+// 比較用の文字列。Firebase は null・空の入れ物を保存しないので、それらを除いてキー順にそろえる
+function shiftDraftStable(value) {
+    const clean = v => {
+        if (v === null || v === undefined) return undefined;
+        if (Array.isArray(v)) {
+            const arr = v.map(clean).map(x => (x === undefined ? null : x));
+            return arr.length ? arr : undefined;
+        }
+        if (typeof v === 'object') {
+            const out = {};
+            Object.keys(v).sort().forEach(k => { const c = clean(v[k]); if (c !== undefined) out[k] = c; });
+            return Object.keys(out).length ? out : undefined;
+        }
+        return v;
+    };
+    return JSON.stringify(clean(value)) || '';
+}
+
+function shiftDraftUsable() {
+    return !!shiftDraftRemote && !shiftDraftRemote.__error;
+}
+
+// ログイン確定後に呼ぶ（店長と担当者だけ）
+function startShiftDraftWatch() {
+    if (shiftDraftRefs || !currentUser) return;
+    const uid = currentUser.uid;
+    const draftRef = database.ref('shiftDraft');
+    const undoRef = database.ref('shiftDraftUndo');
+    const refs = { draftRef, undoRef };
+    shiftDraftRefs = refs;
+    const alive = () => shiftDraftRefs === refs && currentUser && currentUser.uid === uid && isLaborCostManager();
+    draftRef.on('value', snap => {
+        if (!alive()) return;
+        shiftDraftRemote = snap.val();
+        if (shiftDraftActive) {
+            if (!shiftDraftRemote) {
+                shiftDraftLeave();
+                showToast('下書きは閉じられました（反映または破棄）');
+            } else if (!shiftDraftBatch) {
+                shiftDraftLoadIntoState();
+            }
+        }
+        scheduleRender(['main', 'adminPanel']);
+    }, err => {
+        console.error('下書きの読み込みに失敗:', err);
+        if (shiftDraftRefs !== refs) return;
+        if (shiftDraftActive) shiftDraftLeave();
+        shiftDraftRemote = { __error: true };
+        scheduleRender(['main']);
+    });
+    undoRef.on('value', snap => {
+        if (!alive()) return;
+        shiftDraftUndo = snap.val();
+        scheduleRender(['main']);
+    }, err => console.error('取り消し記録の読み込みに失敗:', err));
+}
+
+// ログアウト時の後始末
+function resetShiftDraft() {
+    if (shiftDraftActive) shiftDraftLeave();
+    if (shiftDraftRefs) { shiftDraftRefs.draftRef.off(); shiftDraftRefs.undoRef.off(); shiftDraftRefs = null; }
+    shiftDraftRemote = undefined;
+    shiftDraftUndo = null;
+    shiftDraftBatch = null;
+    renderShiftDraftBar();
+}
+
+// 下書きの中身を画面の状態に入れる
+function shiftDraftLoadIntoState() {
+    if (!shiftDraftActive || !shiftDraftUsable()) return;
+    const data = shiftDraftRemote.data || {};
+    SHIFT_DRAFT_KEYS.forEach(key => { state[key] = shiftDraftList(data[key]); });
+}
+
+// 本番のシフトで fn を実行する（下書き表示中に、本番の人件費を計算するため）
+function shiftDraftWithLive(fn) {
+    if (!shiftDraftActive || !shiftDraftLive) return fn();
+    const keep = {};
+    SHIFT_DRAFT_KEYS.forEach(key => { keep[key] = state[key]; state[key] = shiftDraftLive[key]; });
+    try { return fn(); } finally { SHIFT_DRAFT_KEYS.forEach(key => { state[key] = keep[key]; }); }
+}
+
+function shiftDraftCreate() {
+    if (!state.isAdmin || !isLaborCostManager() || shiftDraftRemote === undefined) return;
+    if (shiftDraftUsable()) { shiftDraftOpen(); return; }
+    if (!confirm('今のシフト表を写して、下書きを作ります。\n\n下書きの中での変更は、「本番に反映」を押すまで他の人には見えません。')) return;
+    const snapshot = {};
+    SHIFT_DRAFT_KEYS.forEach(key => { snapshot[key] = shiftDraftToMap(state[key]); });
+    const now = new Date().toISOString();
+    const who = getCurrentStaffId() || '';
+    database.ref('shiftDraft').set({
+        meta: { createdAt: now, createdBy: who, updatedAt: now, updatedBy: who },
+        base: snapshot,
+        data: snapshot
+    }).then(() => {
+        shiftDraftOpen();
+        showToast('下書きを作りました。自由に組み直してください');
+    }).catch(err => {
+        console.error('下書きの作成に失敗:', err);
+        showToast('下書きを作れませんでした。データベースのルール（shiftDraft）が反映されているか確認してください', 'error');
+    });
+}
+
+function shiftDraftOpen() {
+    if (shiftDraftActive || !shiftDraftUsable() || !state.isAdmin || !isLaborCostManager()) return;
+    shiftDraftLive = {};
+    SHIFT_DRAFT_KEYS.forEach(key => { shiftDraftLive[key] = state[key]; });
+    shiftDraftActive = true;
+    shiftDraftLoadIntoState();
+    scheduleRender(['main', 'adminPanel']);
+}
+
+// 下書きの表示をやめて本番の表示に戻す（下書きは残る）
+function shiftDraftLeave() {
+    if (!shiftDraftActive) return;
+    SHIFT_DRAFT_KEYS.forEach(key => { state[key] = (shiftDraftLive && shiftDraftLive[key]) || []; });
+    shiftDraftActive = false;
+    shiftDraftLive = null;
+    shiftDraftBatch = null;
+    scheduleRender(['main', 'adminPanel']);
+}
+
+function shiftDraftDiscard() {
+    if (!shiftDraftUsable() || !isLaborCostManager()) return;
+    if (!confirm('下書きを捨てます。組み直した内容は消え、元に戻せません。\n（本番のシフト表は変わりません）\n\nよろしいですか？')) return;
+    database.ref('shiftDraft').remove()
+        .then(() => showToast('下書きを捨てました'))
+        .catch(err => { console.error('下書きの破棄に失敗:', err); showToast('下書きを捨てられませんでした', 'error'); });
+}
+
+// 下書きモード中の saveToFirebase の受け皿。1回の操作で出た保存をまとめて扱う
+function shiftDraftQueueSave(key, data) {
+    if (!SHIFT_DRAFT_KEYS.includes(key) && !SHIFT_DRAFT_BLOCKED_KEYS.includes(key)) return null; // シフトと関係ないデータは通常どおり保存
+    if (!shiftDraftBatch) {
+        shiftDraftBatch = { saves: {}, blocked: [] };
+        setTimeout(shiftDraftFlush, 0);
+    }
+    if (SHIFT_DRAFT_KEYS.includes(key)) shiftDraftBatch.saves[key] = shiftDraftToMap(data);
+    else shiftDraftBatch.blocked.push(key);
+    return Promise.resolve();
+}
+
+function shiftDraftFlush() {
+    const batch = shiftDraftBatch;
+    shiftDraftBatch = null;
+    if (!batch || !shiftDraftActive || !shiftDraftUsable()) return;
+    if (batch.blocked.length) {
+        // 申請の承認などは下書きでは扱わない。途中まで変わった画面の状態を、保存済みの内容に戻す
+        shiftDraftLoadIntoState();
+        [...new Set(batch.blocked)].forEach(key => {
+            database.ref(key).once('value').then(snap => {
+                const value = snap.val();
+                state[key] = value ? Object.values(value) : [];
+                scheduleRender(['main', 'adminPanel']);
+            }).catch(err => console.error(`${key} の読み直しに失敗:`, err));
+        });
+        showToast('下書きモード中は、申請の承認や臨時シフトの変更はできません。下書きを閉じてから操作してください', 'error');
+        scheduleRender(['main', 'adminPanel']);
+        return;
+    }
+    const updates = {};
+    Object.keys(batch.saves).forEach(key => { updates['data/' + key] = batch.saves[key]; });
+    updates['meta/updatedAt'] = new Date().toISOString();
+    updates['meta/updatedBy'] = getCurrentStaffId() || '';
+    database.ref('shiftDraft').update(updates).catch(err => {
+        console.error('下書きの保存に失敗:', err);
+        showToast('下書きを保存できませんでした。通信状態を確認してください', 'error');
+        shiftDraftLoadIntoState();
+        scheduleRender(['main', 'adminPanel']);
+    });
+}
+
+// 下書きを作った時点から変えたレコードの一覧。conflict は、その間に本番側でも変わっていたもの
+function shiftDraftDiff(draft, live) {
+    const changes = [];
+    SHIFT_DRAFT_KEYS.forEach(key => {
+        const base = (draft.base && draft.base[key]) || {};
+        const data = (draft.data && draft.data[key]) || {};
+        const now = live[key] || {};
+        new Set([...Object.keys(base), ...Object.keys(data)]).forEach(id => {
+            const b = base[id], d = data[id], l = now[id];
+            if (shiftDraftStable(b) === shiftDraftStable(d)) return;
+            changes.push({
+                key, id,
+                type: !b ? 'add' : (!d ? 'remove' : 'change'),
+                value: d || null,
+                previous: l || null,
+                conflict: shiftDraftStable(b) !== shiftDraftStable(l),
+                name: (d || b || {}).name || ''
+            });
+        });
+    });
+    return changes;
+}
+
+function shiftDraftApply() {
+    if (!shiftDraftActive || !shiftDraftUsable() || !isLaborCostManager()) return;
+    if (shiftDraftBatch) { showToast('保存中です。少し待ってからもう一度押してください'); return; }
+    const live = {};
+    SHIFT_DRAFT_KEYS.forEach(key => { live[key] = shiftDraftToMap(shiftDraftLive[key]); });
+    const changes = shiftDraftDiff(shiftDraftRemote, live);
+    if (changes.length === 0) { showToast('下書きに変更がありません'); return; }
+    const count = type => changes.filter(c => c.type === type).length;
+    const conflicts = changes.filter(c => c.conflict);
+    let message = `下書きを本番のシフト表に反映します。\n\n追加 ${count('add')}件 / 変更 ${count('change')}件 / 削除 ${count('remove')}件\n\n反映すると、全員のシフト表がすぐに変わります。`;
+    if (conflicts.length) {
+        const names = [...new Set(conflicts.map(c => c.name).filter(Boolean))].slice(0, 8).join('、');
+        message += `\n\n⚠️ 下書きを作ったあとに、本番側でも変わったシフトが ${conflicts.length}件あります${names ? `（${names}）` : ''}。\n反映すると、そのシフトは下書きの内容で上書きされます。`;
+    }
+    message += '\n\nよろしいですか？';
+    if (!confirm(message)) return;
+
+    const updates = {};
+    const undoItems = [];
+    changes.forEach(c => {
+        updates[`${c.key}/${c.id}`] = c.value;
+        undoItems.push(c.previous ? { key: c.key, id: c.id, previous: c.previous } : { key: c.key, id: c.id });
+    });
+    updates.shiftDraft = null;
+    updates.shiftDraftUndo = { appliedAt: new Date().toISOString(), appliedBy: getCurrentStaffId() || '', items: undoItems };
+    database.ref().update(updates)
+        .then(() => showToast(`本番に反映しました（${changes.length}件）`))
+        .catch(err => {
+            console.error('下書きの反映に失敗:', err);
+            showToast('反映できませんでした。本番のシフト表は変わっていません', 'error');
+        });
+}
+
+// 直前の反映を取り消す。反映で書き換えたレコードを、反映前の内容に戻す
+function shiftDraftUndoApply() {
+    if (!shiftDraftUndo || !Array.isArray(shiftDraftUndo.items) || !isLaborCostManager() || shiftDraftActive) return;
+    if (!confirm(`直前の反映（${shiftDraftUndo.items.length}件）を取り消して、反映前のシフトに戻します。\n\n反映のあとに同じシフトを変更していた場合、その変更も消えます。\n\nよろしいですか？`)) return;
+    const updates = {};
+    shiftDraftUndo.items.forEach(item => {
+        if (!SHIFT_DRAFT_KEYS.includes(item.key) || item.id == null) return;
+        updates[`${item.key}/${item.id}`] = item.previous || null;
+    });
+    updates.shiftDraftUndo = null;
+    database.ref().update(updates)
+        .then(() => showToast('反映を取り消しました'))
+        .catch(err => { console.error('取り消しに失敗:', err); showToast('取り消せませんでした', 'error'); });
+}
+
+// 下書き表示中の、その日の本番の人件費（差額を出すため）。出せない時は null
+function shiftDraftLiveCost(dateStr, cache) {
+    if (!shiftDraftActive) return null;
+    return shiftDraftWithLive(() => {
+        if (!cache.index) cache.index = buildShiftIndex();
+        const day = laborGanttDay(dateStr, cache.index, cache.days);
+        return day ? day.cost : null;
+    });
+}
+
+function shiftDraftTime(iso) {
+    const d = new Date(iso);
+    if (isNaN(d)) return '';
+    return `${d.getMonth() + 1}/${d.getDate()} ${d.getHours()}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+// シフト表の上に出す帯。店長と担当者が管理者モードの時だけ
+function renderShiftDraftBar() {
+    let bar = document.getElementById('shiftDraftBar');
+    const show = typeof state !== 'undefined' && state.isAdmin && isLaborCostManager() && shiftDraftRemote !== undefined && !(shiftDraftRemote && shiftDraftRemote.__error);
+    document.body.classList.toggle('shift-draft-mode', !!(show && shiftDraftActive));
+    if (!show) { if (bar) bar.remove(); return; }
+    if (!bar) {
+        const anchor = document.querySelector('.gantt-container');
+        if (!anchor || !anchor.parentNode) return;
+        bar = document.createElement('div');
+        bar.id = 'shiftDraftBar';
+        anchor.parentNode.insertBefore(bar, anchor);
+    }
+    bar.className = 'shift-draft-bar' + (shiftDraftActive ? ' is-active' : '');
+
+    if (!shiftDraftRemote) {
+        const undo = shiftDraftUndo && Array.isArray(shiftDraftUndo.items)
+            ? `<button class="btn btn-secondary btn-sm" onclick="shiftDraftUndoApply()">↩ ${shiftDraftTime(shiftDraftUndo.appliedAt)} の反映を取り消す</button>` : '';
+        bar.innerHTML = `<span class="shift-draft-title">✂️ シフト削減の下書き</span>
+            <span class="shift-draft-actions"><button class="btn btn-secondary btn-sm" onclick="shiftDraftCreate()">下書きを作る</button>${undo}</span>`;
+        return;
+    }
+    const meta = shiftDraftRemote.meta || {};
+    if (!shiftDraftActive) {
+        bar.innerHTML = `<span class="shift-draft-title">📝 下書きがあります</span>
+            <span class="shift-draft-note">最終更新 ${shiftDraftTime(meta.updatedAt)}（${spEscape(meta.updatedBy || '')}）</span>
+            <span class="shift-draft-actions">
+                <button class="btn btn-primary btn-sm" onclick="shiftDraftOpen()">下書きを開く</button>
+                <button class="btn btn-secondary btn-sm" onclick="shiftDraftDiscard()">捨てる</button>
+            </span>`;
+        return;
+    }
+
+    // 表示中の週が入る期間で、本番と下書きの人件費を比べる
+    let costHtml = '';
+    try {
+        if (laborWages && !laborWages.__error) {
+            const d = new Date(state.currentWeekStart);
+            const back = (laborPeriodMode === 'payroll' && d.getDate() < LABOR_PERIOD_START_DAY) ? 1 : 0;
+            const first = new Date(d.getFullYear(), d.getMonth() - back, 1);
+            const range = laborPeriodRange({ year: first.getFullYear(), month: first.getMonth() });
+            const total = () => calcPeriodLabor(range.start, range.end, laborWages, state.employees, buildShiftIndex()).totalCost;
+            const draftCost = total();
+            const liveCost = shiftDraftWithLive(total);
+            const diff = draftCost - liveCost;
+            const label = `${range.start.getMonth() + 1}/${range.start.getDate()}〜${range.end.getMonth() + 1}/${range.end.getDate()}`;
+            costHtml = `<span class="shift-draft-cost">${label}の人件費: 今 ${laborYen(liveCost)} → 下書き <strong>${laborYen(draftCost)}</strong>
+                <span class="shift-draft-diff ${diff < 0 ? 'down' : (diff > 0 ? 'up' : '')}">${diff === 0 ? '差なし' : (diff < 0 ? '▼' : '▲') + laborYen(Math.abs(diff))}</span></span>`;
+        }
+    } catch (err) {
+        console.error('下書きの人件費比較に失敗:', err);
+    }
+    bar.innerHTML = `<span class="shift-draft-title">📝 下書きモード</span>
+        <span class="shift-draft-note">ここでの変更は、まだ本番に反映されていません</span>
+        ${costHtml}
+        <span class="shift-draft-actions">
+            <button class="btn btn-primary btn-sm" onclick="shiftDraftApply()">本番に反映</button>
+            <button class="btn btn-secondary btn-sm" onclick="shiftDraftLeave()">下書きを閉じる</button>
+            <button class="btn btn-secondary btn-sm" onclick="shiftDraftDiscard()">下書きを捨てる</button>
+        </span>`;
 }
 
 function laborWageTypeChanged(select) {

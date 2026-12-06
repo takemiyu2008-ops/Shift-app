@@ -9543,6 +9543,41 @@ body.print-layout .shift-bar .shift-time {
     .gantt-date-label .labor-day-mark { font-size: 0.74rem; margin-top: 2px; padding-top: 2px; }
 }
 
+/* シフト削減の下書き（店長と担当者だけ） */
+.shift-draft-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px 14px;
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    margin-bottom: 8px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background: var(--bg-secondary);
+    font-size: 0.85rem;
+    color: var(--text-primary);
+}
+
+.shift-draft-bar.is-active {
+    border: 2px solid #ea580c;
+    background: rgba(234, 88, 12, 0.12);
+    position: sticky;
+    top: 0;
+    z-index: 150;
+}
+
+.shift-draft-title { font-weight: 700; white-space: nowrap; }
+.shift-draft-note { color: var(--text-muted); }
+.shift-draft-cost { font-variant-numeric: tabular-nums; }
+.shift-draft-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+
+.shift-draft-diff { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.shift-draft-diff.down { color: #16a34a; }
+.shift-draft-diff.up { color: #dc2626; }
+
+/* 下書き表示中は、シフト表の枠で本番でないことを示す */
+body.shift-draft-mode .gantt-container { outline: 3px dashed #ea580c; outline-offset: -3px; }
+
 .labor-mode-switch {
     display: flex;
     gap: 6px;
