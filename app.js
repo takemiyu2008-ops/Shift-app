@@ -1776,7 +1776,7 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
         if (laborDay) {
             labelHTML += `<div class="labor-day-mark" title="人件費（概算）と、売上に対する割合">`
                 + `<span class="labor-day-cost">${laborYen(laborDay.cost)}</span>`
-                + `<span class="labor-day-ratio">${laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '売上未入力'}</span></div>`;
+                + `<span class="labor-day-ratio${laborDay.sales ? '' : ' is-empty'}">${laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '売上未入力'}</span></div>`;
         }
 
         // 臨時シフト（特別イベント日）表示
