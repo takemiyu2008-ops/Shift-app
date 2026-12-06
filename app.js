@@ -13145,7 +13145,9 @@ const LABOR_KEY_PATTERN = /^[A-Za-z0-9_-]+$/;
 
 let laborWages = null;      // { 従業員id: { type, amount, breakMinutes } }。未読み込みは null
 let laborWagesLoading = false;
-let laborMonth = null;      // 表示中の期間が始まる月 { year, month }（month は 0〜11）。期間はその月の16日〜翌月15日
+// 集計期間の区切り方。'calendar' = 1日〜月末（売上の締め）、'payroll' = 16日〜翌月15日（給与の締め）
+let laborPeriodMode = 'calendar';
+let laborMonth = null;      // 表示中の期間が始まる月 { year, month }（month は 0〜11）。calendar はその月、payroll はその月の16日〜翌月15日
 let laborOpenDate = '';     // 内訳を開いている日
 let laborSales = null;      // { 'YYYY-MM-DD': { amount, updatedAt, updatedBy } }。未読み込みは null
 let laborSalesRef = null;   // dailySales の購読。ログアウトで外す
@@ -13386,15 +13388,29 @@ function laborShiftMonth(delta) {
 // 今日を含む期間が始まる月。15日までは前月16日からの期間に入る
 function laborCurrentPeriodMonth() {
     const now = new Date();
-    const d = new Date(now.getFullYear(), now.getMonth() - (now.getDate() < LABOR_PERIOD_START_DAY ? 1 : 0), 1);
+    const back = (laborPeriodMode === 'payroll' && now.getDate() < LABOR_PERIOD_START_DAY) ? 1 : 0;
+    const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
     return { year: d.getFullYear(), month: d.getMonth() };
 }
 
 function laborPeriodRange(m) {
+    if (laborPeriodMode !== 'payroll') {
+        return { start: new Date(m.year, m.month, 1), end: new Date(m.year, m.month + 1, 0) };
+    }
     return {
         start: new Date(m.year, m.month, LABOR_PERIOD_START_DAY),
         end: new Date(m.year, m.month + 1, LABOR_PERIOD_START_DAY - 1)
     };
+}
+
+// 区切り方を切り替え、今日を含む期間を出す
+function laborSetPeriodMode(mode) {
+    const next = mode === 'payroll' ? 'payroll' : 'calendar';
+    if (next === laborPeriodMode) return;
+    laborPeriodMode = next;
+    laborMonth = laborCurrentPeriodMonth();
+    laborOpenDate = '';
+    renderAdminPanel();
 }
 
 function laborThisMonth() {
@@ -13557,8 +13573,11 @@ function renderLaborCostAdmin(container) {
     if (!laborMonth) laborMonth = laborCurrentPeriodMonth();
 
     const period = laborPeriodRange(laborMonth);
-    const periodLabel = `${period.start.getFullYear()}年${period.start.getMonth() + 1}月${period.start.getDate()}日〜`
-        + `${period.end.getFullYear() !== period.start.getFullYear() ? period.end.getFullYear() + '年' : ''}${period.end.getMonth() + 1}月${period.end.getDate()}日`;
+    const payroll = laborPeriodMode === 'payroll';
+    const periodLabel = payroll
+        ? `${period.start.getFullYear()}年${period.start.getMonth() + 1}月${period.start.getDate()}日〜`
+            + `${period.end.getFullYear() !== period.start.getFullYear() ? period.end.getFullYear() + '年' : ''}${period.end.getMonth() + 1}月${period.end.getDate()}日`
+        : `${period.start.getFullYear()}年${period.start.getMonth() + 1}月1日〜${period.end.getDate()}日`;
     const result = calcPeriodLabor(period.start, period.end, laborWages, state.employees, buildShiftIndex());
     const todayStr = formatDate(new Date());
     const workedDays = result.days.filter(d => d.entries.length > 0).length;
@@ -13594,13 +13613,17 @@ function renderLaborCostAdmin(container) {
 
     let html = `
         <div class="labor-cost">
+            <div class="labor-mode-switch" role="group" aria-label="集計期間の区切り方">
+                <button class="btn btn-sm ${payroll ? 'btn-secondary' : 'btn-primary'}" aria-pressed="${!payroll}" onclick="laborSetPeriodMode('calendar')">1日〜月末</button>
+                <button class="btn btn-sm ${payroll ? 'btn-primary' : 'btn-secondary'}" aria-pressed="${payroll}" onclick="laborSetPeriodMode('payroll')">16日〜翌月15日</button>
+            </div>
             <div class="labor-month-nav">
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(-1)">◀ 前の期間</button>
                 <strong class="labor-month-label">${periodLabel}</strong>
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">次の期間 ▶</button>
                 <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今の期間</button>
             </div>
-            <p class="labor-note">毎月16日〜翌月15日締めで集計します。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。売上は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
+            <p class="labor-note">${payroll ? '毎月16日〜翌月15日締め（給与の締め）で集計します。' : '毎月1日〜月末で集計します。'}月給の人は、表示中の期間の勤務日に均等に割ります。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。売上は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
             ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
             <div class="fixed-shift-summary labor-summary">
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}

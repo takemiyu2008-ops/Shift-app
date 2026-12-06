@@ -9521,6 +9521,13 @@ body.print-layout .shift-bar .shift-time {
 /* ========================================
    人件費集計（店長専用タブ）
    ======================================== */
+.labor-mode-switch {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
 .labor-month-nav {
     display: flex;
     align-items: center;
