@@ -13306,7 +13306,9 @@ function calcPeriodLabor(startDate, endDate, wages, employees, index) {
             const span = parts.reduce((sum, [a, b]) => sum + (b - a), 0);
             const night = parts.reduce((sum, [a, b]) => sum + laborNightMinutes(a, b), 0);
             const breakMinutes = (wage && Number.isFinite(wage.breakMinutes)) ? wage.breakMinutes : null;
-            const entry = { name, ...calcLaborDay(span, night, breakMinutes), cost: 0, type: 'none', leave: isLeave };
+            // 交通費は出勤1回ごと。有給の日には付けない
+            const transport = (!isLeave && wage && wage.transport > 0) ? wage.transport : 0;
+            const entry = { name, ...calcLaborDay(span, night, breakMinutes), cost: 0, transport, type: 'none', leave: isLeave };
             if (wage && wage.type === 'monthly' && wage.amount > 0) {
                 entry.type = 'monthly';
                 entry.overtimeMin = 0;
@@ -13332,34 +13334,77 @@ function calcPeriodLabor(startDate, endDate, wages, employees, index) {
         days.push({ date: dateStr, entries });
     }
 
+    // 月給なのにこの期間にシフトが1本も無い人も、月給は満額かかる。
+    // 日別の表と人件費率に乗るよう、期間の全日に「固定」の明細として置く（人数と労働時間には数えない）
+    const seenMonthly = new Set();
+    employees.forEach(e => {
+        const wage = wages[e.id];
+        if (!wage || wage.type !== 'monthly' || !(wage.amount > 0)) return;
+        if (empByName.get(e.name) !== e || monthlyEntries.has(e.name) || seenMonthly.has(e.name)) return;
+        seenMonthly.add(e.name);
+        const list = days.map(day => {
+            const entry = { name: e.name, spanMin: 0, breakMin: 0, workMin: 0, nightMin: 0, overtimeMin: 0, cost: 0, transport: 0, type: 'monthly', leave: false, fixed: true };
+            day.entries.push(entry);
+            return entry;
+        });
+        if (list.length) monthlyEntries.set(e.name, { amount: wage.amount, list });
+    });
+
     // 月給は出勤日（有給の日も含む）に均等に割り、端数は最後の出勤日に寄せて月合計を月給に一致させる
+    let monthlyTotal = 0;
+    monthlyEntries.forEach(({ amount }) => { monthlyTotal += amount; });
     monthlyEntries.forEach(({ amount, list }) => {
         const per = Math.floor(amount / list.length);
         list.forEach(e => { e.cost = per; });
         list[list.length - 1].cost = amount - per * (list.length - 1);
     });
 
-    // 月給なのにこの期間にシフトが1本も無い人（計上0円になる）
-    const monthlyNoShift = employees
-        .filter(e => wages[e.id] && wages[e.id].type === 'monthly' && wages[e.id].amount > 0 && !monthlyEntries.has(e.name))
-        .map(e => e.name);
+    // 月給でシフトが無い人（全日に均等割りで置いた人）
+    const monthlyNoShift = [...seenMonthly];
 
     let totalCost = 0;
     let totalWorkMin = 0;
     days.forEach(day => {
-        day.cost = day.entries.reduce((sum, e) => sum + e.cost, 0);
+        day.cost = day.entries.reduce((sum, e) => sum + e.cost + e.transport, 0);
         // 労働時間と人数は実際に働くぶんだけ。有給は金額にだけ入れる
         day.workMin = day.entries.reduce((sum, e) => sum + (e.leave ? 0 : e.workMin), 0);
-        day.people = day.entries.filter(e => !e.leave).length;
+        day.people = day.entries.filter(e => !e.leave && !e.fixed).length;
         day.leaveCount = day.entries.filter(e => e.leave).length;
         totalCost += day.cost;
         totalWorkMin += day.workMin;
     });
 
     return {
-        days, totalCost, totalWorkMin,
+        days, totalCost, totalWorkMin, monthlyTotal,
         unregistered: [...unregistered], excluded: [...excluded], leaveUnknown: [...leaveUnknown], monthlyNoShift
     };
+}
+
+// 期間の明細を人ごとにまとめる。手元の給与計算と一人ずつ見比べるための表に使う。
+// 出勤・時間・交通費・past は cutoff（その日を含む）までのぶん、total は期間全体（予定込み）
+function laborPersonTotals(days, cutoff) {
+    const people = new Map();
+    days.forEach(day => {
+        day.entries.forEach(e => {
+            if (!people.has(e.name)) {
+                people.set(e.name, { name: e.name, type: e.type, shifts: 0, leaves: 0, workMin: 0, nightMin: 0, transport: 0, past: 0, total: 0 });
+            }
+            const p = people.get(e.name);
+            const amount = e.cost + e.transport;
+            p.total += amount;
+            // 月給は日割りにせず、途中までの累計にも満額で入れる
+            if (e.type === 'monthly') p.past += e.cost;
+            if (day.date > cutoff) return;
+            p.past += e.type === 'monthly' ? e.transport : amount;
+            p.transport += e.transport;
+            if (e.fixed) return;
+            if (e.leave) { p.leaves++; return; }
+            p.shifts++;
+            p.workMin += e.workMin;
+            p.nightMin += e.nightMin;
+        });
+    });
+    return [...people.values()].sort((a, b) => a.name.localeCompare(b.name, 'ja'));
 }
 
 // ---- 画面 ----
@@ -13581,9 +13626,14 @@ function renderLaborCostAdmin(container) {
     const result = calcPeriodLabor(period.start, period.end, laborWages, state.employees, buildShiftIndex());
     const todayStr = formatDate(new Date());
     const workedDays = result.days.filter(d => d.entries.length > 0).length;
-    const toDate = result.days.filter(d => d.date <= todayStr).reduce((sum, d) => sum + d.cost, 0);
+    // 累計は、時給の人はその日までのぶん、月給の人は満額
+    const toDate = laborPersonTotals(result.days, todayStr).reduce((sum, p) => sum + p.past, 0);
     const today = result.days.find(d => d.date === todayStr);
     const isCurrentMonth = !!today;
+    const now = new Date();
+    const yesterdayStr = formatDate(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1));
+    const personTotals = laborPersonTotals(result.days, yesterdayStr);
+    const toYesterday = personTotals.reduce((sum, p) => sum + p.past, 0);
 
     // 売上が読めない時（ルール未反映など）も人件費は見せ、売上欄だけ止める
     const salesOk = !laborSales.__error;
@@ -13603,9 +13653,6 @@ function renderLaborCostAdmin(container) {
     if (result.unregistered.length) {
         warnings.push(`時給未登録 ${result.unregistered.length}人（0円で計算）: ${result.unregistered.map(spEscape).join('、')}`);
     }
-    if (result.monthlyNoShift.length) {
-        warnings.push(`月給の人でこの期間にシフトが無いため計上0円: ${result.monthlyNoShift.map(spEscape).join('、')}`);
-    }
 
     if (result.leaveUnknown.length) {
         warnings.push(`有給の勤務時間が記録に無く計上0円: ${result.leaveUnknown.map(spEscape).join('、')}`);
@@ -13623,12 +13670,13 @@ function renderLaborCostAdmin(container) {
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">次の期間 ▶</button>
                 <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今の期間</button>
             </div>
-            <p class="labor-note">${payroll ? '毎月16日〜翌月15日締め（給与の締め）で集計します。' : '毎月1日〜月末で集計します。'}月給の人は、表示中の期間の勤務日に均等に割ります。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。売上は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
+            <p class="labor-note">${payroll ? '毎月16日〜翌月15日締め（給与の締め）で集計します。' : '毎月1日〜月末で集計します。'}月給の人は、累計と期間合計に月給を満額で入れます（日別の表では出勤日に、シフトが無い人は全日に均等に割って表示）。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。交通費は時給設定に金額を入れた人だけ、出勤1回ごとに計上します。週40時間超の割増・社会保険料は含みません。売上は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
             ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
             <div class="fixed-shift-summary labor-summary">
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}
                 <div class="summary-item"><span class="summary-label">期間合計${isCurrentMonth ? '（予定込み）' : ''}</span><span class="summary-value">${laborYen(result.totalCost)}</span></div>
-                ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日までの累計</span><span class="summary-value">${laborYen(toDate)}</span></div>` : ''}
+                ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">昨日までの累計（月給は満額）</span><span class="summary-value">${laborYen(toYesterday)}</span></div>` : ''}
+                ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日までの累計（月給は満額）</span><span class="summary-value">${laborYen(toDate)}</span></div>` : ''}
                 <div class="summary-item"><span class="summary-label">1日平均</span><span class="summary-value">${laborYen(workedDays ? result.totalCost / workedDays : 0)}</span></div>
                 <div class="summary-item"><span class="summary-label">総労働時間</span><span class="summary-value">${(result.totalWorkMin / 60).toFixed(1)}h</span></div>
                 <div class="summary-item"><span class="summary-label">売上合計（税抜）</span><span class="summary-value" id="laborSalesTotal">${salesSum.count ? laborYen(salesSum.sales) : '—'}</span></div>
@@ -13668,7 +13716,7 @@ function renderLaborCostAdmin(container) {
                 html += '<p class="labor-empty">この日の勤務はありません。</p>';
             } else {
                 html += `<table class="labor-detail-table">
-                    <thead><tr><th>名前</th><th>休憩</th><th>実働</th><th>うち深夜</th><th>うち残業</th><th>金額</th></tr></thead><tbody>`;
+                    <thead><tr><th>名前</th><th>休憩</th><th>実働</th><th>うち深夜</th><th>うち残業</th><th>交通費</th><th>金額</th></tr></thead><tbody>`;
                 day.entries.forEach(e => {
                     const tag = e.type === 'monthly' ? '<span class="labor-tag">月給</span>'
                         : (e.type === 'none' ? '<span class="labor-tag warn">未登録</span>' : '');
@@ -13679,7 +13727,8 @@ function renderLaborCostAdmin(container) {
                         <td>${laborDuration(e.workMin)}</td>
                         <td>${laborDuration(e.nightMin)}</td>
                         <td>${laborDuration(e.overtimeMin)}</td>
-                        <td class="labor-amount">${laborYen(e.cost)}</td>
+                        <td>${e.transport ? laborYen(e.transport) : '—'}</td>
+                        <td class="labor-amount">${laborYen(e.cost + e.transport)}</td>
                     </tr>`;
                 });
                 html += '</tbody></table>';
@@ -13693,8 +13742,35 @@ function renderLaborCostAdmin(container) {
             </table>
             </div>
 
+            <h4 class="labor-heading">個人別の合計</h4>
+            <p class="labor-note">手元の給与計算と一人ずつ見比べるための表です。出勤・実働・深夜・交通費・「昨日まで」は昨日までのぶん、「期間合計」はこの先の予定も含みます。金額は交通費込み。月給の人は「昨日まで」にも月給を満額で入れています。${result.excluded.length ? `「除外」のため入れていない人: ${result.excluded.map(spEscape).join('、')}。` : ''}</p>
+            <div class="labor-table-wrap">
+            <table class="labor-detail-table labor-person-table">
+                <thead><tr><th>名前</th><th>出勤</th><th>実働</th><th>うち深夜</th><th>交通費</th><th>昨日まで</th><th>期間合計</th></tr></thead>
+                <tbody>
+                    ${personTotals.map(p => `<tr>
+                        <td>${spEscape(p.name)} ${p.type === 'monthly' ? '<span class="labor-tag">月給</span>' : (p.type === 'none' ? '<span class="labor-tag warn">未登録</span>' : '')}</td>
+                        <td>${p.shifts ? p.shifts + '日' : '—'}${p.leaves ? `<span class="labor-tag">有給${p.leaves}</span>` : ''}</td>
+                        <td>${laborDuration(p.workMin)}</td>
+                        <td>${laborDuration(p.nightMin)}</td>
+                        <td>${p.transport ? laborYen(p.transport) : '—'}</td>
+                        <td class="labor-amount">${laborYen(p.past)}</td>
+                        <td class="labor-amount">${laborYen(p.total)}</td>
+                    </tr>`).join('')}
+                    ${personTotals.length === 0 ? '<tr><td colspan="7" class="labor-empty">この期間の勤務はありません。</td></tr>' : `<tr class="labor-person-total">
+                        <td>合計</td><td></td>
+                        <td>${laborDuration(personTotals.reduce((s, p) => s + p.workMin, 0))}</td>
+                        <td>${laborDuration(personTotals.reduce((s, p) => s + p.nightMin, 0))}</td>
+                        <td>${laborYen(personTotals.reduce((s, p) => s + p.transport, 0))}</td>
+                        <td class="labor-amount">${laborYen(toYesterday)}</td>
+                        <td class="labor-amount">${laborYen(result.totalCost)}</td>
+                    </tr>`}
+                </tbody>
+            </table>
+            </div>
+
             <h4 class="labor-heading">時給設定</h4>
-            <p class="labor-note">休憩は空欄なら法定どおり（6時間超で45分、8時間を超える長さで60分）。分数を入れると、6時間を超える勤務でその値を引きます。「除外」の人は人件費に入りません。</p>
+            <p class="labor-note">交通費は出勤1回あたりの金額です（無い人は空欄）。休憩は空欄なら法定どおり（6時間超で45分、8時間を超える長さで60分）。分数を入れると、6時間を超える勤務でその値を引きます。「除外」の人は人件費に入りません。</p>
             <div class="labor-wage-list">
     `;
 
@@ -13706,6 +13782,7 @@ function renderLaborCostAdmin(container) {
         const amount = w.amount > 0 ? w.amount : '';
         const brk = Number.isFinite(w.breakMinutes) ? w.breakMinutes : '';
         const off = type === 'excluded' ? 'disabled' : '';
+        const transport = w.transport > 0 ? w.transport : '';
         html += `
             <div class="labor-wage-row" data-emp-id="${emp.id}">
                 <span class="labor-wage-name">${spEscape(emp.name)}</span>
@@ -13716,6 +13793,7 @@ function renderLaborCostAdmin(container) {
                 </select>
                 <label class="labor-wage-field"><input type="number" class="labor-wage-amount" inputmode="numeric" min="0" step="1" value="${amount}" placeholder="金額" ${off}><span>円</span></label>
                 <label class="labor-wage-field"><span>休憩</span><input type="number" class="labor-wage-break" inputmode="numeric" min="0" max="480" step="5" value="${brk}" placeholder="法定" ${off}><span>分</span></label>
+                <label class="labor-wage-field"><span>交通費</span><input type="number" class="labor-wage-transport" inputmode="numeric" min="0" step="1" value="${transport}" placeholder="なし" ${off}><span>円/回</span></label>
             </div>`;
     });
 
@@ -13763,14 +13841,18 @@ function saveLaborWages() {
         const breakMinutes = breakText === '' ? null : Number(breakText);
         if (!Number.isFinite(amount) || amount < 0 || amount > 100000000) { invalid = invalid || `${name}さんの金額`; return; }
         if (breakMinutes !== null && (!Number.isInteger(breakMinutes) || breakMinutes < 0 || breakMinutes > 480)) { invalid = invalid || `${name}さんの休憩`; return; }
+        const transportText = row.querySelector('.labor-wage-transport').value.trim();
+        const transport = transportText === '' ? 0 : Number(transportText);
+        if (!Number.isFinite(transport) || transport < 0 || transport > 100000) { invalid = invalid || `${name}さんの交通費`; return; }
         const old = laborWages[id] || {};
         const oldType = ['hourly', 'monthly', 'excluded'].includes(old.type) ? old.type : 'hourly';
         const oldBreak = Number.isFinite(old.breakMinutes) ? old.breakMinutes : null;
+        const oldTransport = old.transport > 0 ? old.transport : 0;
         const data = type === 'excluded'
-            // 除外にした人は、戻した時のために以前の金額と休憩を残す
-            ? { type, amount: old.amount > 0 ? old.amount : 0, breakMinutes: oldBreak }
-            : { type, amount: Math.round(amount), breakMinutes };
-        if (data.type === oldType && data.amount === (old.amount > 0 ? old.amount : 0) && data.breakMinutes === oldBreak) return;
+            // 除外にした人は、戻した時のために以前の金額・休憩・交通費を残す
+            ? { type, amount: old.amount > 0 ? old.amount : 0, breakMinutes: oldBreak, transport: oldTransport }
+            : { type, amount: Math.round(amount), breakMinutes, transport: Math.round(transport) };
+        if (data.type === oldType && data.amount === (old.amount > 0 ? old.amount : 0) && data.breakMinutes === oldBreak && data.transport === oldTransport) return;
         data.updatedAt = new Date().toISOString();
         updates[id] = data;
         next[id] = data;

@@ -9726,6 +9726,10 @@ body.print-layout .shift-bar .shift-time {
 
 .labor-wage-amount { width: 7.5em; text-align: right; }
 .labor-wage-break { width: 5em; text-align: right; }
+.labor-wage-transport { width: 5.5em; text-align: right; }
+
+.labor-person-table { font-size: 0.9rem; }
+.labor-person-total td { font-weight: 700; border-top: 2px solid var(--border-strong); }
 .labor-wage-row input:disabled { opacity: 0.4; }
 
 .labor-wage-actions {
