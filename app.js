@@ -1705,6 +1705,7 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
 
     const shiftIndex = buildShiftIndex();
     const { approvedLeaves, approvedHolidays } = shiftIndex;
+    const laborCache = new Map(); // 人件費の期間計算を、この描画のあいだ使い回す
 
     for (let i = 0; i < 7; i++) {
         const date = new Date(state.currentWeekStart);
@@ -1768,6 +1769,14 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
             labelHTML += `<div class="payday-marks">${payDayInfo.map(p => 
                 `<span class="payday-mark ${p.type}" title="${p.label}">${p.icon} ${p.shortLabel}</span>`
             ).join('')}</div>`;
+        }
+
+        // 人件費と売上比（店長と担当者が管理者モードの時だけ）
+        const laborDay = laborGanttDay(dateStr, shiftIndex, laborCache);
+        if (laborDay) {
+            labelHTML += `<div class="labor-day-mark" title="人件費（概算）と、売上に対する割合">`
+                + `<span class="labor-day-cost">${laborYen(laborDay.cost)}</span>`
+                + `<span class="labor-day-ratio">${laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '売上未入力'}</span></div>`;
         }
 
         // 臨時シフト（特別イベント日）表示
@@ -4451,8 +4460,8 @@ function goToThisWeek() { state.currentWeekStart = getWeekStart(new Date()); ren
 // 認証
 function showPinModal() { document.getElementById('adminPin').value = ''; document.getElementById('pinError').style.display = 'none'; openModal(document.getElementById('pinModalOverlay')); }
 function verifyPin(p) { return p === CONFIG.ADMIN_PIN; }
-function switchToAdmin() { state.isAdmin = true; document.getElementById('roleToggle').classList.add('admin'); document.getElementById('roleText').textContent = '管理者'; document.querySelector('.role-icon').textContent = '👑'; document.getElementById('adminPanel').style.display = 'block'; renderAdminPanel(); updateMessageBar(); }
-function switchToStaff() { state.isAdmin = false; document.getElementById('roleToggle').classList.remove('admin'); document.getElementById('roleText').textContent = 'スタッフ'; document.querySelector('.role-icon').textContent = '👤'; document.getElementById('adminPanel').style.display = 'none'; updateMessageBar(); }
+function switchToAdmin() { state.isAdmin = true; document.getElementById('roleToggle').classList.add('admin'); document.getElementById('roleText').textContent = '管理者'; document.querySelector('.role-icon').textContent = '👑'; document.getElementById('adminPanel').style.display = 'block'; renderAdminPanel(); updateMessageBar(); laborRefreshGantt(); }
+function switchToStaff() { state.isAdmin = false; document.getElementById('roleToggle').classList.remove('admin'); document.getElementById('roleText').textContent = 'スタッフ'; document.querySelector('.role-icon').textContent = '👤'; document.getElementById('adminPanel').style.display = 'none'; updateMessageBar(); laborRefreshGantt(); }
 function toggleRole() { state.isAdmin ? switchToStaff() : showPinModal(); }
 
 // 管理者タブの通知バッジ更新
@@ -13163,6 +13172,40 @@ function isLaborCostManager() {
 function applyLaborCostAccess() {
     const btn = document.getElementById('laborCostTabBtn');
     if (btn) btn.style.display = isLaborCostManager() ? '' : 'none';
+    // シフト表の日付の下にも人件費を出すので、タブを開く前に読んでおく
+    if (isLaborCostManager()) {
+        if (laborWages === null) loadLaborWages();
+        if (laborSales === null) startLaborSalesWatch();
+    }
+}
+
+// シフト表（ガントチャート）の人件費表示を描き直す。店長と担当者の時だけ
+function laborRefreshGantt() {
+    if (isLaborCostManager()) scheduleRender(['main']);
+}
+
+// シフト表の日付の下に出す、その日の人件費と売上。出せない時は null。
+// 他の従業員に画面を見せる時はスタッフ表示に切り替えれば消える
+function laborGanttDay(dateStr, index, cache) {
+    try {
+        if (!state.isAdmin || !isLaborCostManager() || !laborWages || laborWages.__error) return null;
+        const d = spParseDate(dateStr);
+        const back = (laborPeriodMode === 'payroll' && d.getDate() < LABOR_PERIOD_START_DAY) ? 1 : 0;
+        const first = new Date(d.getFullYear(), d.getMonth() - back, 1);
+        const key = `${first.getFullYear()}-${first.getMonth()}`;
+        if (!cache.has(key)) {
+            const range = laborPeriodRange({ year: first.getFullYear(), month: first.getMonth() });
+            const result = calcPeriodLabor(range.start, range.end, laborWages, state.employees, index);
+            cache.set(key, new Map(result.days.map(day => [day.date, day.cost])));
+        }
+        const cost = cache.get(key).get(dateStr);
+        if (cost === undefined) return null;
+        const sales = (laborSales && !laborSales.__error) ? laborSalesAmount(laborSales, dateStr) : null;
+        return { cost, sales };
+    } catch (err) {
+        console.error('シフト表の人件費表示に失敗:', err);
+        return null;
+    }
 }
 
 // ログアウト時の後始末。次にログインした人へ時給を残さない
@@ -13172,6 +13215,7 @@ function resetLaborCost() {
     laborOpenDate = '';
     if (laborSalesRef) { laborSalesRef.off(); laborSalesRef = null; }
     laborSales = null;
+    laborPeriodMode = 'calendar';
     const btn = document.getElementById('laborCostTabBtn');
     if (btn) { btn.style.display = 'none'; btn.classList.remove('active'); }
     if (state.activeAdminTab === 'laborCost') {
@@ -13455,6 +13499,7 @@ function laborSetPeriodMode(mode) {
     laborPeriodMode = next;
     laborMonth = laborCurrentPeriodMonth();
     laborOpenDate = '';
+    laborRefreshGantt();
     renderAdminPanel();
 }
 
@@ -13485,6 +13530,7 @@ function loadLaborWages() {
         })
         .then(() => {
             laborWagesLoading = false;
+            laborRefreshGantt();
             if (state.activeAdminTab === 'laborCost') renderAdminPanel();
         });
 }
@@ -13528,6 +13574,7 @@ function startLaborSalesWatch() {
         if (laborSalesRef !== ref || !currentUser || currentUser.uid !== uid || !isLaborCostManager()) return;
         const first = laborSales === null || !!laborSales.__error;
         laborSales = snap.val() || {};
+        laborRefreshGantt();
         if (state.activeAdminTab !== 'laborCost') return;
         // 入力中の欄を壊さないよう、表ができていれば数字だけ書き換える
         if (first || !document.querySelector('.labor-sales-input')) renderAdminPanel();
@@ -13864,6 +13911,7 @@ function saveLaborWages() {
             if (!laborWages || laborWages.__error) return;
             Object.assign(laborWages, next);
             showToast('時給設定を保存しました');
+            laborRefreshGantt();
             if (state.activeAdminTab === 'laborCost') renderAdminPanel();
         })
         .catch(err => {

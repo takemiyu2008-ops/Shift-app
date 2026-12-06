@@ -9521,6 +9521,27 @@ body.print-layout .shift-bar .shift-time {
 /* ========================================
    人件費集計（店長専用タブ）
    ======================================== */
+/* シフト表の日付の下に出す人件費と売上比（店長と担当者だけ） */
+.gantt-date-label .labor-day-mark {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    margin-top: 4px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-color);
+    font-size: 0.72rem;
+    line-height: 1.35;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.labor-day-cost { font-weight: 700; color: var(--text-primary); }
+.labor-day-ratio { color: var(--text-muted); }
+
+@media (max-width: 768px) {
+    .gantt-date-label .labor-day-mark { font-size: 0.62rem; margin-top: 2px; padding-top: 2px; }
+}
+
 .labor-mode-switch {
     display: flex;
     gap: 6px;
