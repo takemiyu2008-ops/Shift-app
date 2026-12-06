@@ -213,6 +213,11 @@ function renderUserLoginList(users) {
 //    '392@staff.local' として直書きしている。店長が代わるときはルール側も直して再デプロイすること。
 const AUTO_ADMIN_STAFF_IDS = ['392'];
 
+// 人件費タブ（売上入力・人件費率・時給設定）を使える従業員番号。店長と、その担当者。
+// ここに載せた人は PIN なしで管理者モードで始まるが、販売記録アルバムの管理と通知は店長だけのまま。
+// ※ firebase_rules.json の wages と dailySales にも同じ番号を直書きしている。変える時はルールも直して再デプロイすること。
+const LABOR_COST_STAFF_IDS = ['392', '260'];
+
 // 従業員番号をメールアドレスに変換
 function staffIdToEmail(staffId) {
     return staffId + '@staff.local';
@@ -367,7 +372,7 @@ auth.onAuthStateChanged((user) => {
                 }
 
                 // 特定の従業員番号は自動で管理者モードで開始（PIN入力不要）
-                if (AUTO_ADMIN_STAFF_IDS.includes(loginStaffId) && typeof switchToAdmin === 'function') {
+                if ((AUTO_ADMIN_STAFF_IDS.includes(loginStaffId) || LABOR_COST_STAFF_IDS.includes(loginStaffId)) && typeof switchToAdmin === 'function') {
                     switchToAdmin();
                 }
 
@@ -13117,15 +13122,18 @@ function submitSalesPhotoViewers(event, form) {
 
 
 // ========================================
-// 人件費集計（店長専用）
+// 人件費集計（店長と担当者専用）
 // ----------------------------------------
 // - シフト表の予定（固定シフト・単日上書き・交代・承認済みの休日／有給／半休を反映）から、
 //   日ごとの人件費を計算する。打刻の実績ではない
-// - 時給データは wages/{従業員id} に置く。読めるのは店長（AUTO_ADMIN_STAFF_IDS）だけで、
+// - 時給データは wages/{従業員id} に置く。読めるのは LABOR_COST_STAFF_IDS の人だけで、
 //   画面で隠すだけでなく firebase_rules.json の wages でも守っている。
 //   PIN で管理者モードに入っただけの人には見えない
 // - 従業員データ（employees）は全員が読めるので、時給をそちらに足してはいけない
-// - 常時購読はしない。タブを開いた時に1回読み、保存は変更した人のぶんだけ書く
+// - 時給は常時購読しない。タブを開いた時に1回読み、保存は変更した人のぶんだけ書く
+// - 日々の売上（税抜）は dailySales/{YYYY-MM-DD} に置く。読み書きできる人は wages と同じ。
+//   こちらはタブを開いてからログアウトまで購読し、別の端末で入れた値がすぐ出るようにする。
+//   保存は1日ぶんずつ書く（全件上書きの saveToFirebase は使わない）
 // - 夜勤は開始日の人件費に入れる（休憩と8時間超の判定を1勤務単位で行うため）
 // ========================================
 const LABOR_NIGHT_RATE = 0.25;        // 深夜（22時〜翌5時）の割増率
@@ -13139,12 +13147,17 @@ let laborWages = null;      // { 従業員id: { type, amount, breakMinutes } }�
 let laborWagesLoading = false;
 let laborMonth = null;      // 表示中の期間が始まる月 { year, month }（month は 0〜11）。期間はその月の16日〜翌月15日
 let laborOpenDate = '';     // 内訳を開いている日
+let laborSales = null;      // { 'YYYY-MM-DD': { amount, updatedAt, updatedBy } }。未読み込みは null
+let laborSalesRef = null;   // dailySales の購読。ログアウトで外す
+
+const LABOR_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const LABOR_SALES_MAX = 100000000;
 
 function isLaborCostManager() {
-    return AUTO_ADMIN_STAFF_IDS.includes(getCurrentStaffId() || '');
+    return LABOR_COST_STAFF_IDS.includes(getCurrentStaffId() || '');
 }
 
-// ログイン確定後に呼ぶ。店長の時だけ管理者メニューに「人件費」を出す
+// ログイン確定後に呼ぶ。店長と担当者の時だけ管理者メニューに「人件費」を出す
 function applyLaborCostAccess() {
     const btn = document.getElementById('laborCostTabBtn');
     if (btn) btn.style.display = isLaborCostManager() ? '' : 'none';
@@ -13155,6 +13168,8 @@ function resetLaborCost() {
     laborWages = null;
     laborWagesLoading = false;
     laborOpenDate = '';
+    if (laborSalesRef) { laborSalesRef.off(); laborSalesRef = null; }
+    laborSales = null;
     const btn = document.getElementById('laborCostTabBtn');
     if (btn) { btn.style.display = 'none'; btn.classList.remove('active'); }
     if (state.activeAdminTab === 'laborCost') {
@@ -13413,14 +13428,125 @@ function loadLaborWages() {
         });
 }
 
-function renderLaborCostAdmin(container) {
-    if (!isLaborCostManager()) {
-        container.innerHTML = '<p class="labor-empty">人件費は店長アカウントでログインした時だけ表示されます。</p>';
+// ---- 売上と人件費率 ----
+
+// その日の売上（税抜）。未入力・0 は null
+function laborSalesAmount(sales, dateStr) {
+    const item = sales && sales[dateStr];
+    const amount = item ? Number(item.amount) : NaN;
+    return Number.isFinite(amount) && amount > 0 ? amount : null;
+}
+
+// 人件費 ÷ 売上。売上が無い時は「—」
+function laborRatioText(cost, sales) {
+    if (!(sales > 0)) return '—';
+    return (cost / sales * 100).toFixed(1) + '%';
+}
+
+// 売上を入れた日だけで合計する。未入力の日の人件費を混ぜると率が実際より高く出るため
+// rows: [{ cost, sales }]（sales は未入力なら null）
+function laborSalesSummary(rows) {
+    const sum = { sales: 0, cost: 0, count: 0 };
+    rows.forEach(r => {
+        if (!(r.sales > 0)) return;
+        sum.sales += r.sales;
+        sum.cost += r.cost;
+        sum.count++;
+    });
+    return sum;
+}
+
+// dailySales を購読する。別の端末で入れた売上もすぐ画面に出る
+function startLaborSalesWatch() {
+    if (laborSalesRef || !currentUser) return;
+    const uid = currentUser.uid;
+    const ref = database.ref('dailySales');
+    laborSalesRef = ref;
+    ref.on('value', snap => {
+        // 購読中にログアウト・別ユーザーへ切り替わっていたら捨てる
+        if (laborSalesRef !== ref || !currentUser || currentUser.uid !== uid || !isLaborCostManager()) return;
+        const first = laborSales === null || !!laborSales.__error;
+        laborSales = snap.val() || {};
+        if (state.activeAdminTab !== 'laborCost') return;
+        // 入力中の欄を壊さないよう、表ができていれば数字だけ書き換える
+        if (first || !document.querySelector('.labor-sales-input')) renderAdminPanel();
+        else laborSyncSalesInputs();
+    }, err => {
+        console.error('売上データの読み込みに失敗:', err);
+        if (laborSalesRef !== ref) return;
+        laborSales = { __error: true };
+        if (state.activeAdminTab === 'laborCost') renderAdminPanel();
+    });
+}
+
+// 保存済みの売上を入力欄へ写す。入力中の欄には触らない
+function laborSyncSalesInputs() {
+    if (!laborSales || laborSales.__error) return;
+    document.querySelectorAll('.labor-sales-input').forEach(input => {
+        if (input === document.activeElement) return;
+        const amount = laborSalesAmount(laborSales, input.dataset.date);
+        input.value = amount === null ? '' : amount;
+    });
+    laborRefreshSalesView();
+}
+
+// 入力欄の今の値から、各日の人件費率と集計の数字を書き直す（再描画はしない）
+function laborRefreshSalesView() {
+    const rows = [];
+    document.querySelectorAll('.labor-sales-input').forEach(input => {
+        const cost = Number(input.dataset.cost) || 0;
+        const value = input.value.trim() === '' ? NaN : Number(input.value);
+        const sales = Number.isFinite(value) && value > 0 ? value : null;
+        rows.push({ cost, sales });
+        const cell = input.closest('tr').querySelector('.labor-ratio');
+        if (cell) cell.textContent = laborRatioText(cost, sales);
+    });
+    const sum = laborSalesSummary(rows);
+    const total = document.getElementById('laborSalesTotal');
+    const ratio = document.getElementById('laborRatioTotal');
+    const label = document.getElementById('laborRatioLabel');
+    if (total) total.textContent = sum.count ? laborYen(sum.sales) : '—';
+    if (ratio) ratio.textContent = laborRatioText(sum.cost, sum.sales);
+    if (label) label.textContent = `人件費率（入力済み${sum.count}日）`;
+}
+
+// 売上欄の入力が確定した時に、その日のぶんだけ dailySales/{日付} に書く
+function laborSalesChanged(input) {
+    if (!isLaborCostManager() || !laborSales || laborSales.__error) return;
+    const dateStr = input.dataset.date || '';
+    if (!LABOR_DATE_PATTERN.test(dateStr)) return;
+    const text = input.value.trim();
+    const amount = text === '' ? 0 : Number(text);
+    // 数字として読めない入力は value が空になる。空欄（＝消す）と取り違えない
+    if ((input.validity && input.validity.badInput) || !Number.isFinite(amount) || amount < 0 || amount > LABOR_SALES_MAX) {
+        showToast(`${spDateLabel(dateStr)}の売上を確認してください`, 'error');
         return;
     }
+    const next = Math.round(amount);
+    if (next === (laborSalesAmount(laborSales, dateStr) || 0)) return;
+    const ref = database.ref('dailySales/' + dateStr);
+    const job = next > 0
+        ? ref.set({ amount: next, updatedAt: new Date().toISOString(), updatedBy: getCurrentStaffId() || '' })
+        : ref.remove();
+    job.catch(err => {
+        console.error('売上の保存に失敗:', err);
+        showToast('売上を保存できませんでした', 'error');
+    });
+}
+
+function renderLaborCostAdmin(container) {
+    if (!isLaborCostManager()) {
+        container.innerHTML = '<p class="labor-empty">人件費は店長・担当者のアカウントでログインした時だけ表示されます。</p>';
+        return;
+    }
+    if (laborSales === null) startLaborSalesWatch();
     if (laborWages === null) {
         container.innerHTML = '<p class="labor-empty">読み込み中...</p>';
         loadLaborWages();
+        return;
+    }
+    if (laborSales === null) {
+        container.innerHTML = '<p class="labor-empty">読み込み中...</p>';
         return;
     }
     if (laborWages.__error) {
@@ -13440,7 +13566,21 @@ function renderLaborCostAdmin(container) {
     const today = result.days.find(d => d.date === todayStr);
     const isCurrentMonth = !!today;
 
+    // 売上が読めない時（ルール未反映など）も人件費は見せ、売上欄だけ止める
+    const salesOk = !laborSales.__error;
+    const sales = salesOk ? laborSales : {};
+    const salesSum = laborSalesSummary(result.days.map(d => ({ cost: d.cost, sales: laborSalesAmount(sales, d.date) })));
+
+    // 他のデータの更新でこの画面が作り直されても、打ちかけの売上を消さない
+    const active = document.activeElement;
+    const typing = active && active.classList && active.classList.contains('labor-sales-input') && container.contains(active)
+        ? { date: active.dataset.date, value: active.value }
+        : null;
+
     const warnings = [];
+    if (!salesOk) {
+        warnings.push('売上データを読み込めませんでした。データベースのルール（dailySales）が反映されているか確認してください');
+    }
     if (result.unregistered.length) {
         warnings.push(`時給未登録 ${result.unregistered.length}人（0円で計算）: ${result.unregistered.map(spEscape).join('、')}`);
     }
@@ -13460,7 +13600,7 @@ function renderLaborCostAdmin(container) {
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">次の期間 ▶</button>
                 <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今の期間</button>
             </div>
-            <p class="labor-note">毎月16日〜翌月15日締めで集計します。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。</p>
+            <p class="labor-note">毎月16日〜翌月15日締めで集計します。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。週40時間超の割増・交通費・社会保険料は含みません。売上は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
             ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
             <div class="fixed-shift-summary labor-summary">
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}
@@ -13468,9 +13608,12 @@ function renderLaborCostAdmin(container) {
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日までの累計</span><span class="summary-value">${laborYen(toDate)}</span></div>` : ''}
                 <div class="summary-item"><span class="summary-label">1日平均</span><span class="summary-value">${laborYen(workedDays ? result.totalCost / workedDays : 0)}</span></div>
                 <div class="summary-item"><span class="summary-label">総労働時間</span><span class="summary-value">${(result.totalWorkMin / 60).toFixed(1)}h</span></div>
+                <div class="summary-item"><span class="summary-label">売上合計（税抜）</span><span class="summary-value" id="laborSalesTotal">${salesSum.count ? laborYen(salesSum.sales) : '—'}</span></div>
+                <div class="summary-item"><span class="summary-label" id="laborRatioLabel">人件費率（入力済み${salesSum.count}日）</span><span class="summary-value" id="laborRatioTotal">${laborRatioText(salesSum.cost, salesSum.sales)}</span></div>
             </div>
+            <div class="labor-table-wrap">
             <table class="labor-table">
-                <thead><tr><th>日付</th><th>人数</th><th>労働時間</th><th>人件費</th></tr></thead>
+                <thead><tr><th>日付</th><th>人数</th><th>労働時間</th><th>人件費</th><th>売上（税抜）</th><th>人件費率</th></tr></thead>
                 <tbody>
     `;
 
@@ -13484,15 +13627,20 @@ function renderLaborCostAdmin(container) {
             (dow === 0 || getJapaneseHoliday(date)) ? 'is-sunday' : (dow === 6 ? 'is-saturday' : ''),
             open ? 'is-open' : ''
         ].filter(Boolean).join(' ');
+        const daySales = laborSalesAmount(sales, day.date);
+        // 明日以降はまだ売上が無いので入力させない
+        const salesOff = (!salesOk || day.date > todayStr) ? 'disabled' : '';
         html += `
             <tr class="${rowClass}" onclick="laborToggleDay('${day.date}')">
                 <td>${open ? '▼' : '▶'} ${spDateLabel(day.date)}</td>
                 <td>${day.people}人${day.leaveCount ? `<span class="labor-tag">有給${day.leaveCount}</span>` : ''}</td>
                 <td>${laborDuration(day.workMin)}</td>
                 <td class="labor-amount">${laborYen(day.cost)}</td>
+                <td class="labor-sales-cell" onclick="event.stopPropagation()"><input type="number" class="labor-sales-input" inputmode="numeric" min="0" step="1" data-date="${day.date}" data-cost="${Math.round(day.cost)}" value="${daySales === null ? '' : daySales}" placeholder="${salesOff ? '' : '売上'}" aria-label="${spDateLabel(day.date)}の売上（税抜）" oninput="laborRefreshSalesView()" onchange="laborSalesChanged(this)" onblur="laborSalesChanged(this)" ${salesOff}></td>
+                <td class="labor-amount labor-ratio">${laborRatioText(day.cost, daySales)}</td>
             </tr>`;
         if (open) {
-            html += `<tr class="labor-detail-row"><td colspan="4">`;
+            html += `<tr class="labor-detail-row"><td colspan="6">`;
             if (day.entries.length === 0) {
                 html += '<p class="labor-empty">この日の勤務はありません。</p>';
             } else {
@@ -13520,6 +13668,7 @@ function renderLaborCostAdmin(container) {
     html += `
                 </tbody>
             </table>
+            </div>
 
             <h4 class="labor-heading">時給設定</h4>
             <p class="labor-note">休憩は空欄なら法定どおり（6時間超で45分、8時間を超える長さで60分）。分数を入れると、6時間を超える勤務でその値を引きます。「除外」の人は人件費に入りません。</p>
@@ -13556,6 +13705,15 @@ function renderLaborCostAdmin(container) {
     `;
 
     container.innerHTML = html;
+
+    if (typing) {
+        const input = [...container.querySelectorAll('.labor-sales-input')].find(el => el.dataset.date === typing.date);
+        if (input && !input.disabled) {
+            input.value = typing.value;
+            input.focus();
+            laborRefreshSalesView();
+        }
+    }
 }
 
 function laborWageTypeChanged(select) {

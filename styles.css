@@ -9632,6 +9632,33 @@ body.print-layout .shift-bar .shift-time {
     font-variant-numeric: tabular-nums;
 }
 
+/* 列が増えたので、狭い画面では表だけ横に送れるようにする */
+.labor-table-wrap { overflow-x: auto; }
+
+.labor-sales-cell { cursor: default; }
+
+.labor-sales-input {
+    width: 7.5em;
+    padding: 6px 8px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: 0.9rem;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.labor-sales-input:disabled { opacity: 0.35; }
+
+.labor-ratio { min-width: 4.5em; }
+
+@media (max-width: 520px) {
+    .labor-table th,
+    .labor-table td { padding: 8px 6px; }
+    .labor-sales-input { width: 6.5em; }
+}
+
 .labor-detail-row > td {
     padding: 4px 0 12px 16px;
     white-space: normal;
