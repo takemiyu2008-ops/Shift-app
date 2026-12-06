@@ -13708,8 +13708,8 @@ function renderLaborCostAdmin(container) {
     let html = `
         <div class="labor-cost">
             <div class="labor-mode-switch" role="group" aria-label="集計期間の区切り方">
-                <button class="btn btn-sm ${payroll ? 'btn-secondary' : 'btn-primary'}" aria-pressed="${!payroll}" onclick="laborSetPeriodMode('calendar')">1日〜月末</button>
-                <button class="btn btn-sm ${payroll ? 'btn-primary' : 'btn-secondary'}" aria-pressed="${payroll}" onclick="laborSetPeriodMode('payroll')">16日〜翌月15日</button>
+                <button class="btn btn-sm ${payroll ? 'btn-secondary' : 'btn-primary'}" aria-pressed="${!payroll}" onclick="laborSetPeriodMode('calendar')" title="1日〜月末で集計">売上入力</button>
+                <button class="btn btn-sm ${payroll ? 'btn-primary' : 'btn-secondary'}" aria-pressed="${payroll}" onclick="laborSetPeriodMode('payroll')" title="16日〜翌月15日（給与の締め）で集計">人件費・時給入力</button>
             </div>
             <div class="labor-month-nav">
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(-1)">◀ 前の期間</button>
