@@ -9525,25 +9525,45 @@ body.print-layout .shift-bar .shift-time {
 .gantt-date-label .labor-day-mark {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    margin-top: 4px;
+    align-self: stretch;
+    margin: 4px -10px 0;
     padding-top: 4px;
     border-top: 1px dashed var(--border-color);
-    font-size: 0.92rem;
+    font-size: 0.95rem;
     line-height: 1.35;
     font-variant-numeric: tabular-nums;
+}
+
+/* 見出し語を左、数値を右に置く。入りきらない時は数値だけ次の行へ */
+.labor-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0 4px;
+}
+
+.labor-cap {
+    font-size: 0.72em;
+    font-weight: 600;
+    color: var(--text-primary);
+    opacity: 0.75;
     white-space: nowrap;
 }
 
-.labor-day-cost { font-weight: 700; color: var(--text-primary); }
-.labor-day-ratio { font-weight: 700; color: #ea580c; }
-.labor-waste-day { font-weight: 700; color: #7c3aed; }
-.labor-waste-day.is-empty { font-size: 0.8em; font-weight: 400; color: var(--text-muted); }
-.labor-waste-sub { font-size: 0.82em; color: var(--text-muted); }
-.labor-day-ratio.is-empty { font-size: 0.8em; font-weight: 400; color: var(--text-muted); }
+.labor-val {
+    margin-left: auto;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+}
+
+.labor-val.is-ratio { color: #ea580c; }
+.labor-val.is-waste { color: #e11d48; }
+.labor-val.is-empty { font-size: 0.8em; font-weight: 400; opacity: 0.6; }
 
 @media (max-width: 768px) {
-    .gantt-date-label .labor-day-mark { font-size: 0.74rem; margin-top: 2px; padding-top: 2px; }
+    .gantt-date-label .labor-day-mark { font-size: 0.82rem; margin: 2px 0 0; padding-top: 2px; }
 }
 
 /* シフト削減の下書き（店長と担当者だけ） */

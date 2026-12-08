@@ -1784,24 +1784,26 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
             ).join('')}</div>`;
         }
 
-        // 人件費と売上比（店長と担当者が管理者モードの時だけ）
+        // 人件費・売上比・廃棄（店長と担当者が管理者モードの時だけ）
         const laborDay = laborGanttDay(dateStr, shiftIndex, laborCache);
         if (laborDay) {
+            // 1行 = 見出し語 + 数値。欄が狭い時は数値が次の行に折り返す
+            const line = (cap, value, cls = '') => `<span class="labor-line"><span class="labor-cap">${cap}</span><span class="labor-val ${cls}">${value}</span></span>`;
             labelHTML += `<div class="labor-day-mark" title="人件費（概算）と、売上に対する割合">`
-                + `<span class="labor-day-cost">${laborYen(laborDay.cost)}</span>`
-                + `<span class="labor-day-ratio${laborDay.sales ? '' : ' is-empty'}">${laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '売上未入力'}</span>`;
+                + line('人件費', laborYen(laborDay.cost))
+                + line('売上比', laborDay.sales ? laborRatioText(laborDay.cost, laborDay.sales) : '未入力', laborDay.sales ? 'is-ratio' : 'is-empty');
             // 下書き表示中は、本番との差額も出す
             const liveCost = shiftDraftLiveCost(dateStr, laborLiveCache);
             if (liveCost !== null && Math.round(liveCost) !== Math.round(laborDay.cost)) {
                 const diff = laborDay.cost - liveCost;
-                labelHTML += `<span class="shift-draft-diff ${diff < 0 ? 'down' : 'up'}">${diff < 0 ? '▼' : '▲'}${laborYen(Math.abs(diff))}</span>`;
+                labelHTML += line('差額', `${diff < 0 ? '▼' : '▲'}${laborYen(Math.abs(diff))}`, `shift-draft-diff ${diff < 0 ? 'down' : 'up'}`);
             }
             labelHTML += '</div>';
             // 廃棄金額: その日・その月（1日〜月末）の合計・入力した日の平均
             labelHTML += `<div class="labor-day-mark labor-day-waste" title="廃棄金額（税抜）。月計と平均は1日〜月末、平均は入力した日で割った額">`
-                + `<span class="labor-waste-day${laborDay.waste ? '' : ' is-empty'}">${laborDay.waste ? '廃棄 ' + laborYen(laborDay.waste) : '廃棄未入力'}</span>`
+                + line('廃棄', laborDay.waste ? laborYen(laborDay.waste) : '未入力', laborDay.waste ? 'is-waste' : 'is-empty')
                 + (laborDay.wasteMonth.count
-                    ? `<span class="labor-waste-sub">月計 ${laborYen(laborDay.wasteMonth.total)}</span><span class="labor-waste-sub">平均 ${laborYen(laborDay.wasteMonth.avg)}</span>`
+                    ? line('月計', laborYen(laborDay.wasteMonth.total)) + line('平均', laborYen(laborDay.wasteMonth.avg))
                     : '')
                 + '</div>';
         }
@@ -13846,7 +13848,7 @@ function renderLaborCostAdmin(container) {
     let html = `
         <div class="labor-cost">
             <div class="labor-mode-switch" role="group" aria-label="集計期間の区切り方">
-                <button class="btn btn-sm ${payroll ? 'btn-secondary' : 'btn-primary'}" aria-pressed="${!payroll}" onclick="laborSetPeriodMode('calendar')" title="1日〜月末で集計">売上入力</button>
+                <button class="btn btn-sm ${payroll ? 'btn-secondary' : 'btn-primary'}" aria-pressed="${!payroll}" onclick="laborSetPeriodMode('calendar')" title="1日〜月末で集計">売上・廃棄金額入力</button>
                 <button class="btn btn-sm ${payroll ? 'btn-primary' : 'btn-secondary'}" aria-pressed="${payroll}" onclick="laborSetPeriodMode('payroll')" title="16日〜翌月15日（給与の締め）で集計">人件費・時給入力</button>
             </div>
             <div class="labor-month-nav">
