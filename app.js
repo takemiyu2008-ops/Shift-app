@@ -1797,6 +1797,13 @@ function renderGanttBody(todayStr = formatDate(new Date())) {
                 labelHTML += `<span class="shift-draft-diff ${diff < 0 ? 'down' : 'up'}">${diff < 0 ? '▼' : '▲'}${laborYen(Math.abs(diff))}</span>`;
             }
             labelHTML += '</div>';
+            // 廃棄金額: その日・その月（1日〜月末）の合計・入力した日の平均
+            labelHTML += `<div class="labor-day-mark labor-day-waste" title="廃棄金額（税抜）。月計と平均は1日〜月末、平均は入力した日で割った額">`
+                + `<span class="labor-waste-day${laborDay.waste ? '' : ' is-empty'}">${laborDay.waste ? '廃棄 ' + laborYen(laborDay.waste) : '廃棄未入力'}</span>`
+                + (laborDay.wasteMonth.count
+                    ? `<span class="labor-waste-sub">月計 ${laborYen(laborDay.wasteMonth.total)}</span><span class="labor-waste-sub">平均 ${laborYen(laborDay.wasteMonth.avg)}</span>`
+                    : '')
+                + '</div>';
         }
 
         // 臨時シフト（特別イベント日）表示
@@ -13273,8 +13280,11 @@ function laborGanttDay(dateStr, index, cache) {
         }
         const cost = cache.get(key).get(dateStr);
         if (cost === undefined) return null;
-        const sales = (laborSales && !laborSales.__error) ? laborSalesAmount(laborSales, dateStr) : null;
-        return { cost, sales };
+        const salesOk = laborSales && !laborSales.__error;
+        const sales = salesOk ? laborSalesAmount(laborSales, dateStr) : null;
+        const waste = salesOk ? laborWasteAmount(laborSales, dateStr) : null;
+        const wasteMonth = salesOk ? laborWasteMonth(laborSales, dateStr) : { total: 0, count: 0, avg: 0 };
+        return { cost, sales, waste, wasteMonth };
     } catch (err) {
         console.error('シフト表の人件費表示に失敗:', err);
         return null;
@@ -13661,12 +13671,35 @@ function startLaborSalesWatch() {
     });
 }
 
-// 保存済みの売上を入力欄へ写す。入力中の欄には触らない
+// その日の廃棄金額（税抜）。未入力・0 は null
+function laborWasteAmount(sales, dateStr) {
+    const item = sales && sales[dateStr];
+    const waste = item ? Number(item.waste) : NaN;
+    return Number.isFinite(waste) && waste > 0 ? waste : null;
+}
+
+// 廃棄の合計・入力した日数・1日平均。values は各日の廃棄（未入力は null）
+function laborWasteSummary(values) {
+    const sum = { total: 0, count: 0, avg: 0 };
+    values.forEach(v => { if (v > 0) { sum.total += v; sum.count++; } });
+    sum.avg = sum.count ? sum.total / sum.count : 0;
+    return sum;
+}
+
+// その日が入る暦月（1日〜月末）の廃棄の合計と平均。売上と廃棄は暦月で締めるため、期間の切り替えには従わない
+function laborWasteMonth(sales, dateStr) {
+    const prefix = dateStr.slice(0, 8);
+    return laborWasteSummary(Object.keys(sales || {}).filter(k => k.startsWith(prefix)).map(k => laborWasteAmount(sales, k)));
+}
+
+// 保存済みの売上と廃棄を入力欄へ写す。入力中の欄には触らない
 function laborSyncSalesInputs() {
     if (!laborSales || laborSales.__error) return;
-    document.querySelectorAll('.labor-sales-input').forEach(input => {
+    document.querySelectorAll('.labor-sales-input, .labor-waste-input').forEach(input => {
         if (input === document.activeElement) return;
-        const amount = laborSalesAmount(laborSales, input.dataset.date);
+        const amount = input.classList.contains('labor-waste-input')
+            ? laborWasteAmount(laborSales, input.dataset.date)
+            : laborSalesAmount(laborSales, input.dataset.date);
         input.value = amount === null ? '' : amount;
     });
     laborRefreshSalesView();
@@ -13674,11 +13707,14 @@ function laborSyncSalesInputs() {
 
 // 入力欄の今の値から、各日の人件費率と集計の数字を書き直す（再描画はしない）
 function laborRefreshSalesView() {
+    const amountOf = input => {
+        const value = input.value.trim() === '' ? NaN : Number(input.value);
+        return Number.isFinite(value) && value > 0 ? value : null;
+    };
     const rows = [];
     document.querySelectorAll('.labor-sales-input').forEach(input => {
         const cost = Number(input.dataset.cost) || 0;
-        const value = input.value.trim() === '' ? NaN : Number(input.value);
-        const sales = Number.isFinite(value) && value > 0 ? value : null;
+        const sales = amountOf(input);
         rows.push({ cost, sales });
         const cell = input.closest('tr').querySelector('.labor-ratio');
         if (cell) cell.textContent = laborRatioText(cost, sales);
@@ -13690,29 +13726,53 @@ function laborRefreshSalesView() {
     if (total) total.textContent = sum.count ? laborYen(sum.sales) : '—';
     if (ratio) ratio.textContent = laborRatioText(sum.cost, sum.sales);
     if (label) label.textContent = `人件費率（入力済み${sum.count}日）`;
+
+    const waste = laborWasteSummary([...document.querySelectorAll('.labor-waste-input')].map(amountOf));
+    const wasteTotal = document.getElementById('laborWasteTotal');
+    const wasteAvg = document.getElementById('laborWasteAvg');
+    const wasteLabel = document.getElementById('laborWasteAvgLabel');
+    if (wasteTotal) wasteTotal.textContent = waste.count ? laborYen(waste.total) : '—';
+    if (wasteAvg) wasteAvg.textContent = waste.count ? laborYen(waste.avg) : '—';
+    if (wasteLabel) wasteLabel.textContent = `廃棄 1日平均（入力済み${waste.count}日）`;
 }
 
-// 売上欄の入力が確定した時に、その日のぶんだけ dailySales/{日付} に書く
+// 売上・廃棄の入力が確定した時に、その日のぶんだけ dailySales/{日付} に書く。
+// 1日ぶんを { amount: 売上, waste: 廃棄 } でまとめて持つ。ルールが amount を数値で求めるので、廃棄だけの日は amount を 0 にする
 function laborSalesChanged(input) {
     if (!isLaborCostManager() || !laborSales || laborSales.__error) return;
     const dateStr = input.dataset.date || '';
     if (!LABOR_DATE_PATTERN.test(dateStr)) return;
-    const text = input.value.trim();
-    const amount = text === '' ? 0 : Number(text);
-    // 数字として読めない入力は value が空になる。空欄（＝消す）と取り違えない
-    if ((input.validity && input.validity.badInput) || !Number.isFinite(amount) || amount < 0 || amount > LABOR_SALES_MAX) {
-        showToast(`${spDateLabel(dateStr)}の売上を確認してください`, 'error');
-        return;
-    }
-    const next = Math.round(amount);
-    if (next === (laborSalesAmount(laborSales, dateStr) || 0)) return;
+    const row = input.closest('tr');
+    if (!row) return;
+    let invalid = '';
+    const read = (selector, label) => {
+        const el = row.querySelector(selector);
+        if (!el) return 0;
+        const text = el.value.trim();
+        const amount = text === '' ? 0 : Number(text);
+        // 数字として読めない入力は value が空になる。空欄（＝消す）と取り違えない
+        if ((el.validity && el.validity.badInput) || !Number.isFinite(amount) || amount < 0 || amount > LABOR_SALES_MAX) {
+            invalid = invalid || label;
+            return 0;
+        }
+        return Math.round(amount);
+    };
+    const sales = read('.labor-sales-input', '売上');
+    const waste = read('.labor-waste-input', '廃棄');
+    if (invalid) { showToast(`${spDateLabel(dateStr)}の${invalid}を確認してください`, 'error'); return; }
+    if (sales === (laborSalesAmount(laborSales, dateStr) || 0) && waste === (laborWasteAmount(laborSales, dateStr) || 0)) return;
     const ref = database.ref('dailySales/' + dateStr);
-    const job = next > 0
-        ? ref.set({ amount: next, updatedAt: new Date().toISOString(), updatedBy: getCurrentStaffId() || '' })
-        : ref.remove();
+    let job;
+    if (sales > 0 || waste > 0) {
+        const data = { amount: sales, updatedAt: new Date().toISOString(), updatedBy: getCurrentStaffId() || '' };
+        if (waste > 0) data.waste = waste;
+        job = ref.set(data);
+    } else {
+        job = ref.remove();
+    }
     job.catch(err => {
-        console.error('売上の保存に失敗:', err);
-        showToast('売上を保存できませんでした', 'error');
+        console.error('売上・廃棄の保存に失敗:', err);
+        showToast('保存できませんでした', 'error');
     });
 }
 
@@ -13763,9 +13823,13 @@ function renderLaborCostAdmin(container) {
 
     // 他のデータの更新でこの画面が作り直されても、打ちかけの売上を消さない
     const active = document.activeElement;
-    const typing = active && active.classList && active.classList.contains('labor-sales-input') && container.contains(active)
-        ? { date: active.dataset.date, value: active.value }
+    const typingClass = active && active.classList
+        ? ['labor-sales-input', 'labor-waste-input'].find(c => active.classList.contains(c))
         : null;
+    const typing = typingClass && container.contains(active)
+        ? { cls: typingClass, date: active.dataset.date, value: active.value }
+        : null;
+    const wasteSum = laborWasteSummary(result.days.map(d => laborWasteAmount(sales, d.date)));
 
     const warnings = [];
     if (!salesOk) {
@@ -13791,7 +13855,7 @@ function renderLaborCostAdmin(container) {
                 <button class="btn btn-secondary btn-sm" onclick="laborShiftMonth(1)">次の期間 ▶</button>
                 <button class="btn btn-secondary btn-sm" onclick="laborThisMonth()">今の期間</button>
             </div>
-            <p class="labor-note">${payroll ? '毎月16日〜翌月15日締め（給与の締め）で集計します。' : '毎月1日〜月末で集計します。'}月給の人は、累計と期間合計に月給を満額で入れます（日別の表では出勤日に、シフトが無い人は全日に均等に割って表示）。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。交通費は時給設定に金額を入れた人だけ、出勤1回ごとに計上します。週40時間超の割増・社会保険料は含みません。売上は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
+            <p class="labor-note">${payroll ? '毎月16日〜翌月15日締め（給与の締め）で集計します。' : '毎月1日〜月末で集計します。'}月給の人は、累計と期間合計に月給を満額で入れます（日別の表では出勤日に、シフトが無い人は全日に均等に割って表示）。シフト表の予定から計算した概算です。深夜（22時〜翌5時）と1日8時間超は25%増し。夜勤は開始日に計上。有給は予定していた勤務時間ぶんの賃金を計上（労働時間には入れません）。交通費は時給設定に金額を入れた人だけ、出勤1回ごとに計上します。週40時間超の割増・社会保険料は含みません。売上と廃棄金額は税抜で入力します（入力するとすぐ保存）。人件費率は人件費÷売上で、集計の率は売上を入れた日だけで計算します。</p>
             ${warnings.map(w => `<p class="labor-warning">⚠️ ${w}</p>`).join('')}
             <div class="fixed-shift-summary labor-summary">
                 ${isCurrentMonth ? `<div class="summary-item"><span class="summary-label">今日</span><span class="summary-value">${laborYen(today.cost)}</span></div>` : ''}
@@ -13802,10 +13866,12 @@ function renderLaborCostAdmin(container) {
                 <div class="summary-item"><span class="summary-label">総労働時間</span><span class="summary-value">${(result.totalWorkMin / 60).toFixed(1)}h</span></div>
                 <div class="summary-item"><span class="summary-label">売上合計（税抜）</span><span class="summary-value" id="laborSalesTotal">${salesSum.count ? laborYen(salesSum.sales) : '—'}</span></div>
                 <div class="summary-item"><span class="summary-label" id="laborRatioLabel">人件費率（入力済み${salesSum.count}日）</span><span class="summary-value" id="laborRatioTotal">${laborRatioText(salesSum.cost, salesSum.sales)}</span></div>
+                <div class="summary-item"><span class="summary-label">廃棄合計（税抜）</span><span class="summary-value" id="laborWasteTotal">${wasteSum.count ? laborYen(wasteSum.total) : '—'}</span></div>
+                <div class="summary-item"><span class="summary-label" id="laborWasteAvgLabel">廃棄 1日平均（入力済み${wasteSum.count}日）</span><span class="summary-value" id="laborWasteAvg">${wasteSum.count ? laborYen(wasteSum.avg) : '—'}</span></div>
             </div>
             <div class="labor-table-wrap">
             <table class="labor-table">
-                <thead><tr><th>日付</th><th>人数</th><th>労働時間</th><th>人件費</th><th>売上（税抜）</th><th>人件費率</th></tr></thead>
+                <thead><tr><th>日付</th><th>人数</th><th>労働時間</th><th>人件費</th><th>売上（税抜）</th><th>廃棄（税抜）</th><th>人件費率</th></tr></thead>
                 <tbody>
     `;
 
@@ -13820,6 +13886,7 @@ function renderLaborCostAdmin(container) {
             open ? 'is-open' : ''
         ].filter(Boolean).join(' ');
         const daySales = laborSalesAmount(sales, day.date);
+        const dayWaste = laborWasteAmount(sales, day.date);
         // 明日以降はまだ売上が無いので入力させない
         const salesOff = (!salesOk || day.date > todayStr) ? 'disabled' : '';
         html += `
@@ -13829,10 +13896,11 @@ function renderLaborCostAdmin(container) {
                 <td>${laborDuration(day.workMin)}</td>
                 <td class="labor-amount">${laborYen(day.cost)}</td>
                 <td class="labor-sales-cell" onclick="event.stopPropagation()"><input type="number" class="labor-sales-input" inputmode="numeric" min="0" step="1" data-date="${day.date}" data-cost="${Math.round(day.cost)}" value="${daySales === null ? '' : daySales}" placeholder="${salesOff ? '' : '売上'}" aria-label="${spDateLabel(day.date)}の売上（税抜）" oninput="laborRefreshSalesView()" onchange="laborSalesChanged(this)" onblur="laborSalesChanged(this)" ${salesOff}></td>
+                <td class="labor-sales-cell" onclick="event.stopPropagation()"><input type="number" class="labor-waste-input" inputmode="numeric" min="0" step="1" data-date="${day.date}" value="${dayWaste === null ? '' : dayWaste}" placeholder="${salesOff ? '' : '廃棄'}" aria-label="${spDateLabel(day.date)}の廃棄金額（税抜）" oninput="laborRefreshSalesView()" onchange="laborSalesChanged(this)" onblur="laborSalesChanged(this)" ${salesOff}></td>
                 <td class="labor-amount labor-ratio">${laborRatioText(day.cost, daySales)}</td>
             </tr>`;
         if (open) {
-            html += `<tr class="labor-detail-row"><td colspan="6">`;
+            html += `<tr class="labor-detail-row"><td colspan="7">`;
             if (day.entries.length === 0) {
                 html += '<p class="labor-empty">この日の勤務はありません。</p>';
             } else {
@@ -13929,7 +13997,7 @@ function renderLaborCostAdmin(container) {
     container.innerHTML = html;
 
     if (typing) {
-        const input = [...container.querySelectorAll('.labor-sales-input')].find(el => el.dataset.date === typing.date);
+        const input = [...container.querySelectorAll('.' + typing.cls)].find(el => el.dataset.date === typing.date);
         if (input && !input.disabled) {
             input.value = typing.value;
             input.focus();
