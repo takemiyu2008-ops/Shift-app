@@ -14671,6 +14671,7 @@ function saveLaborWages() {
 // - reservationItems  : 予約商品・お知らせ（商品名、予約締切日、受渡日、重要度、メモ）
 // - reservationOrders : お客様のご予約（商品、受渡日、受付日、数量、メモ、受渡済み、photos{pid:{thumb,order}}＝一覧用の小さな画像）
 // - reservationPhotos : 予約票の写真の本体（{ご予約id}/{pid}）。1件に複数枚。開いたご予約の分だけ読む
+// - ご予約ごとに進捗（やること）を steps{sid:{text,date,done,order}} で持ち、済んだらレ点を付ける
 // - 氏名や連絡先は文字では持たない。写真で確認する
 // - 保存は1件ずつの個別書き込み。saveToFirebase（全件上書き）は使わない
 // - 対象の3名には、ログインのたびに受渡前のご予約と期限内の予約商品をポップアップで出す
@@ -14685,6 +14686,8 @@ const RSV_PHOTO_MAX_EDGE = 1600;  // 予約票の文字が拡大して読める�
 const RSV_THUMB_EDGE = 160;       // 一覧用の小さな画像
 const RSV_MAX_PHOTOS = 6;         // ご予約1件に入れられる写真の枚数
 const RSV_PID_PATTERN = /^p[a-z0-9]+$/;
+const RSV_SID_PATTERN = /^s[a-z0-9]+$/;
+const RSV_MAX_STEPS = 10;         // ご予約1件に入れられる「やること」の数
 
 let rsvItems = [];
 let rsvOrders = [];
@@ -14842,6 +14845,38 @@ function rsvThumbHtml(o) {
     return `<button type="button" class="rsv-thumb" data-rsv="photo" data-id="${o.id}" aria-label="予約票の写真を大きく見る（${photos.length}枚）"><img src="${photos[0].thumb}" alt="">${photos.length > 1 ? `<span class="rsv-thumb-count">${photos.length}枚</span>` : ''}</button>`;
 }
 
+// ご予約の進捗（やること）を並び順どおりの配列にする（壊れた項目は除く）
+function rsvStepList(o) {
+    return Object.entries((o && o.steps) || {})
+        .filter(([sid, st]) => RSV_SID_PATTERN.test(sid) && st && typeof st.text === 'string' && st.text)
+        .sort((a, b) => (Number(a[1].order) || 0) - (Number(b[1].order) || 0))
+        .map(([sid, st]) => ({ sid, text: st.text, date: spParseDate(st.date) ? st.date : '', done: st.done === true }));
+}
+
+function rsvProgressText(steps) {
+    const done = steps.filter(st => st.done).length;
+    return `進捗 ${done} / ${steps.length}${done === steps.length ? '　すべて完了' : ''}`;
+}
+
+function rsvStepRowClass(st) {
+    const left = st.date ? rsvDaysLeft(st.date) : null;
+    return 'rsv-step' + (st.done ? ' is-done' : (left !== null && left < 0 ? ' is-late' : (left === 0 ? ' is-today' : '')));
+}
+
+// 進捗の一覧。レ点を付け外しできるのは書ける2名だけ（見るだけの人には押せない形で出す）
+function rsvStepsHtml(o) {
+    const steps = rsvStepList(o);
+    if (steps.length === 0) return '';
+    const canEdit = isReservationEditor();
+    return `<div class="rsv-steps">
+        <div class="rsv-progress" data-id="${o.id}">${rsvProgressText(steps)}</div>
+        ${steps.map(st => `<label class="${rsvStepRowClass(st)}">
+            <input type="checkbox" data-rsv="step-toggle" data-id="${o.id}" data-sid="${st.sid}"${st.done ? ' checked' : ''}${canEdit ? '' : ' disabled'}>
+            <span class="rsv-step-text">${st.date ? `<b>${spDateLabel(st.date)}</b> ` : ''}${spEscape(st.text)}</span>
+        </label>`).join('')}
+    </div>`;
+}
+
 function rsvOrderCardHtml(o, manage) {
     const overdue = !o.done && rsvDaysLeft(o.pickup) < 0;
     const photo = rsvThumbHtml(o);
@@ -14857,6 +14892,7 @@ function rsvOrderCardHtml(o, manage) {
             <div class="rsv-top"><div class="rsv-title">${spEscape(o.product)} × ${Number(o.qty) || 1}</div>${o.done ? '<span class="rsv-badge rsv-badge-done">受渡済み</span>' : ''}</div>
             <div class="rsv-dates"><span>受渡 <b>${spDateLabel(o.pickup)}</b>${rsvPickupHtml(o)}</span>${spParseDate(o.received) ? `<span>受付 <b>${spDateLabel(o.received)}</b></span>` : ''}</div>
             ${o.memo ? `<div class="rsv-memo">${spEscape(o.memo)}</div>` : ''}
+            ${rsvStepsHtml(o)}
             ${manage && o.updatedBy ? `<div class="rsv-meta">登録: ${spEscape(o.updatedBy)}</div>` : ''}
             ${actions}
         </div>
@@ -14902,6 +14938,9 @@ function rsvHandleClick(e) {
     if (act === 'order-done') return rsvToggleDone(id);
     if (act === 'photo-del') return rsvDeletePhoto(id, el.dataset.pid || '', overlay);
     if (act === 'photo-clear') return rsvClearFormPhoto(overlay, id);
+    if (act === 'step-toggle') return rsvToggleStep(id, el.dataset.sid || '', el);
+    if (act === 'step-add') return rsvAddStepRow(overlay.querySelector('form'), null, true);
+    if (act === 'step-remove') { const row = el.closest('.rsv-step-row'); if (row) row.remove(); return; }
 }
 
 // ログイン直後: 対象の3名にだけ、受渡前のご予約と期限内の予約商品を出す。0件なら何もしない
@@ -15009,8 +15048,15 @@ function rsvCalendarHtml() {
     const month = rsvCalMonth.getMonth();
     // 日付ごとにまとめる
     const byDay = {};
-    const day = iso => (byDay[iso] = byDay[iso] || { open: [], done: [], deadlines: [], pickups: [] });
+    const day = iso => (byDay[iso] = byDay[iso] || { open: [], done: [], deadlines: [], pickups: [], todo: 0, stepOrders: [] });
     rsvOrders.forEach(o => day(o.pickup)[o.done ? 'done' : 'open'].push(o));
+    // 日付つきの「やること」は、その日にも印を付ける（まだ済んでいない数）
+    rsvOrders.forEach(o => rsvStepList(o).forEach(st => {
+        if (!st.date) return;
+        const info = day(st.date);
+        if (!st.done) info.todo++;
+        if (!info.stepOrders.includes(o)) info.stepOrders.push(o);
+    }));
     rsvItems.forEach(it => {
         if (spParseDate(it.deadline)) day(it.deadline).deadlines.push(it);
         if (spParseDate(it.pickup)) day(it.pickup).pickups.push(it);
@@ -15034,6 +15080,7 @@ function rsvCalendarHtml() {
         if (info) {
             if (info.open.length) { marks.push(`<span class="rsv-cal-mark rsv-cal-open${iso < todayIso ? ' is-overdue' : ''}">受渡${info.open.length}</span>`); said.push(`受渡前のご予約${info.open.length}件`); }
             else if (info.done.length) { marks.push(`<span class="rsv-cal-mark rsv-cal-done">済${info.done.length}</span>`); said.push(`受渡済み${info.done.length}件`); }
+            if (info.todo) { marks.push(`<span class="rsv-cal-mark rsv-cal-todo${iso < todayIso ? ' is-overdue' : ''}">作業${info.todo}</span>`); said.push(`やること${info.todo}件`); }
             if (info.deadlines.length) { marks.push('<span class="rsv-cal-mark rsv-cal-deadline">締切</span>'); said.push(`予約締切${info.deadlines.length}件`); }
             if (info.pickups.length) { marks.push('<span class="rsv-cal-mark rsv-cal-pickup">受渡日</span>'); said.push(`商品の受渡日${info.pickups.length}件`); }
         }
@@ -15043,13 +15090,16 @@ function rsvCalendarHtml() {
     }
 
     // 選んだ日の中身
-    const sel = byDay[rsvCalDay] || { open: [], done: [], deadlines: [], pickups: [] };
+    const sel = byDay[rsvCalDay] || { open: [], done: [], deadlines: [], pickups: [], todo: 0, stepOrders: [] };
     const lines = []
         .concat(sel.deadlines.map(it => `<div class="rsv-cal-line"><span class="rsv-cal-mark rsv-cal-deadline">締切</span>${spEscape(it.title)} の予約締切日</div>`))
         .concat(sel.pickups.map(it => `<div class="rsv-cal-line"><span class="rsv-cal-mark rsv-cal-pickup">受渡日</span>${spEscape(it.title)} の受渡日</div>`));
     const dayOrders = sel.open.concat(sel.done);
-    const detail = (lines.length || dayOrders.length)
-        ? `${lines.join('')}${dayOrders.length ? `<div class="rsv-list">${dayOrders.map(o => rsvOrderCardHtml(o, true)).join('')}</div>` : ''}`
+    // この日にやることがあるご予約（受渡がこの日のものは下の一覧に出るので除く）
+    const stepOrders = sel.stepOrders.filter(o => !dayOrders.includes(o));
+    const block = (title, list) => list.length ? `<div class="rsv-section-head">${title}</div><div class="rsv-list">${list.map(o => rsvOrderCardHtml(o, true)).join('')}</div>` : '';
+    const detail = (lines.length || dayOrders.length || stepOrders.length)
+        ? `${lines.join('')}${block('この日にやることがあるご予約', stepOrders)}${block('この日が受渡のご予約', dayOrders)}`
         : '<div class="rsv-empty">この日の予約はありません。</div>';
 
     return `<div class="rsv-cal">
@@ -15063,6 +15113,7 @@ function rsvCalendarHtml() {
         <div class="rsv-cal-grid">${cells.join('')}</div>
         <div class="rsv-cal-legend">
             <span><span class="rsv-cal-mark rsv-cal-open">受渡3</span>お客様の受渡（件数）</span>
+            <span><span class="rsv-cal-mark rsv-cal-todo">作業1</span>やること（未完了の数）</span>
             <span><span class="rsv-cal-mark rsv-cal-deadline">締切</span>予約商品の締切日</span>
             <span><span class="rsv-cal-mark rsv-cal-pickup">受渡日</span>予約商品の受渡日</span>
         </div>
@@ -15198,6 +15249,12 @@ function rsvOpenOrderForm(id) {
             </div>
             <div class="form-group"><label>受付日（予約を受けた日・対応日）<input type="date" name="received" value="${spEscape(o ? o.received || '' : rsvIso(new Date()))}"></label></div>
             <div class="form-group"><label>メモ（受取の時間帯、支払い済み など）<textarea name="memo" maxlength="300" rows="3">${spEscape(o ? o.memo || '' : '')}</textarea></label></div>
+            <div class="form-group">
+                <span class="rsv-legend">進捗（やること）</span>
+                <p class="rsv-hint">受渡までにやることを並べます。済んだら一覧でレ点を付けます。日付は空でも構いません。</p>
+                <div class="rsv-step-rows"></div>
+                <button type="button" class="btn btn-secondary btn-sm" data-rsv="step-add">＋ やることを追加</button>
+            </div>
             <p class="rsv-error" role="alert"></p>
             <div class="modal-actions">
                 <button type="button" class="btn btn-secondary" data-rsv="close">キャンセル</button>
@@ -15206,12 +15263,74 @@ function rsvOpenOrderForm(id) {
         </div>
     </form>`);
     const form = overlay.querySelector('form');
+    if (o) rsvStepList(o).forEach(st => rsvAddStepRow(form, st, false));
     // フォーム上の写真の並び。image を持つものが今回足した写真、持たないものは保存済みの写真
     form.rsvPhotos = o ? rsvPhotoList(o).map(p => ({ pid: p.pid, thumb: p.thumb })) : [];
     rsvRenderFormPhotos(form);
     form.elements.photo.addEventListener('change', () => rsvPickFormPhotos(form));
     form.addEventListener('submit', e => { e.preventDefault(); rsvSaveOrder(form, o); });
     setTimeout(() => form.elements.product.focus(), 50);
+}
+
+// 入力画面に「やること」の行を足す。st があれば保存済みの行（レ点の状態は行に持たせて引き継ぐ）
+function rsvAddStepRow(form, st, focus) {
+    const rows = form && form.querySelector('.rsv-step-rows');
+    if (!rows) return;
+    if (rows.children.length >= RSV_MAX_STEPS) return rsvFormError(form, `やることは1件に${RSV_MAX_STEPS}個までです。`);
+    const row = document.createElement('div');
+    row.className = 'rsv-step-row';
+    row.dataset.sid = st ? st.sid : rsvNewId('s');
+    if (st && st.done) row.dataset.done = '1';
+    row.innerHTML = `<input type="date" class="rsv-step-date" aria-label="やる日" value="${spEscape(st ? st.date : '')}">
+        <input type="text" class="rsv-step-input" maxlength="60" aria-label="やること" placeholder="例: ご進物申込書に記入しレジ予約" value="${spEscape(st ? st.text : '')}">
+        <button type="button" class="rsv-step-remove" data-rsv="step-remove" aria-label="このやることを外す">×</button>`;
+    rows.appendChild(row);
+    if (focus) row.querySelector('.rsv-step-date').focus();
+}
+
+// 入力画面の「やること」を保存用の形にする。内容が空の行は捨てる。日付が変なら null を返す
+function rsvReadStepRows(form) {
+    const steps = {};
+    let i = 0;
+    for (const row of form.querySelectorAll('.rsv-step-row')) {
+        const text = row.querySelector('.rsv-step-input').value.trim().slice(0, 60);
+        const date = row.querySelector('.rsv-step-date').value;
+        if (!text) {
+            if (date) return null;
+            continue;
+        }
+        if (date && (!RSV_DATE_PATTERN.test(date) || !spParseDate(date))) return null;
+        if (!RSV_SID_PATTERN.test(row.dataset.sid || '') || i >= RSV_MAX_STEPS) continue;
+        steps[row.dataset.sid] = { text, date, done: row.dataset.done === '1', order: i++ };
+    }
+    return steps;
+}
+
+// レ点の付け外し。その1つだけを書き換える（ほかの人が同時に別のレ点を付けても消さない）
+function rsvToggleStep(id, sid, box) {
+    const o = rsvOrders.find(x => x.id === id);
+    if (!o || !o.steps || !o.steps[sid] || !isReservationEditor()) { box.checked = !box.checked; return; }
+    const done = box.checked;
+    box.disabled = true;
+    database.ref('reservationOrders/' + id).update({ ['steps/' + sid + '/done']: done, updatedAt: new Date().toISOString() }).then(() => {
+        o.steps[sid].done = done;
+        // 開いている画面すべて（ログイン時の表示・一覧・カレンダー）の同じレ点と進捗の数を合わせる
+        const steps = rsvStepList(o);
+        document.querySelectorAll(`.rsv-overlay input[data-rsv="step-toggle"][data-id="${id}"][data-sid="${sid}"]`).forEach(el => {
+            el.checked = done;
+            el.disabled = false;
+            const st = steps.find(x => x.sid === sid);
+            if (st) el.closest('.rsv-step').className = rsvStepRowClass(st);
+        });
+        document.querySelectorAll(`.rsv-overlay .rsv-progress[data-id="${id}"]`).forEach(el => { el.textContent = rsvProgressText(steps); });
+        // カレンダーの「やること」の印は件数が変わるので描き直す
+        if (rsvSub === 'calendar') rsvRenderPanel();
+    }).catch(err => {
+        console.error('進捗の保存に失敗:', err);
+        box.checked = !done;
+        box.disabled = false;
+        showToast('レ点を保存できませんでした', 'error');
+    });
 }
 
 function rsvRenderFormPhotos(form) {
@@ -15270,6 +15389,8 @@ function rsvSaveOrder(form, existing) {
     const received = String(fd.get('received') || '');
     if (received && (!RSV_DATE_PATTERN.test(received) || !spParseDate(received))) return rsvFormError(form, '受付日を正しく入力してください。', 'received');
     if (received && received > pickup) return rsvFormError(form, '受付日が受渡日より後になっています。', 'received');
+    const steps = rsvReadStepRows(form);
+    if (!steps) return rsvFormError(form, 'やることの内容が空の行、または日付が正しくない行があります。');
     const id = existing ? existing.id : rsvNewId('ro-');
     const list = form.rsvPhotos.slice(0, RSV_MAX_PHOTOS);
     const added = list.filter(p => p.image);
@@ -15283,6 +15404,7 @@ function rsvSaveOrder(form, existing) {
         updatedAt: new Date().toISOString(),
         updatedBy: rsvEditorName()
     };
+    if (Object.keys(steps).length) order.steps = steps;
     if (list.length) {
         order.photos = {};
         list.forEach((p, i) => { order.photos[p.pid] = { thumb: p.thumb, order: i }; });

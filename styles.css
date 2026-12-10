@@ -10021,3 +10021,36 @@ button.rsv-thumb { cursor: pointer; }
 .rsv-cal-day-head { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-color); }
 .rsv-cal-line { font-size: 0.88rem; margin-bottom: 8px; overflow-wrap: anywhere; }
 .rsv-cal-line .rsv-cal-mark { margin-right: 6px; }
+
+/* 予約情報: 進捗（やること） */
+.rsv-steps { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border-color); }
+.rsv-progress { font-size: 0.78rem; font-weight: 700; color: var(--text-secondary); margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+.rsv-step { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; font-size: 0.9rem; cursor: pointer; }
+.rsv-step input[type="checkbox"] { width: 22px; height: 22px; flex: 0 0 22px; margin: 0; accent-color: var(--success); cursor: pointer; }
+.rsv-step input[type="checkbox"]:disabled { cursor: default; }
+.rsv-step-text { min-width: 0; overflow-wrap: anywhere; }
+.rsv-step-text b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.rsv-step.is-done .rsv-step-text { color: var(--text-muted); text-decoration: line-through; }
+.rsv-step.is-late .rsv-step-text b { color: var(--danger); }
+.rsv-step.is-today .rsv-step-text b { color: var(--warning); }
+.rsv-cal-todo { background: var(--info); }
+.rsv-cal-todo.is-overdue { background: var(--danger); }
+
+.rsv-step-rows { display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.rsv-step-rows:empty { display: none; }
+.rsv-step-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.rsv-form .form-group .rsv-step-row input.rsv-step-date { flex: 0 0 10.5em; width: 10.5em; padding: 9px 8px; }
+.rsv-form .form-group .rsv-step-row input.rsv-step-input { flex: 1 1 12em; width: auto; min-width: 0; padding: 9px 10px; }
+.rsv-step-remove {
+    flex: 0 0 32px;
+    width: 32px;
+    height: 32px;
+    border: none;
+    border-radius: 50%;
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    font-size: 1.1rem;
+    line-height: 1;
+    cursor: pointer;
+}
+.rsv-step-remove:hover { background: var(--danger); color: #fff; }
