@@ -1567,6 +1567,8 @@ function collectDayShifts(dateStr, index) {
         // 単日上書きがあるか確認
         const override = dayOverrides.find(o => o.fixedShiftId === f.id);
         if (override) {
+            // 「前日から開始」に変更した日は、前日の通常シフトが本体なのでこの日のバーは出さない
+            if (isPrevDayMoveActive(override)) return null;
             // 休日上書きの場合は休日バーとして表示
             if (override.isDayOff) {
                 return {
@@ -1594,6 +1596,7 @@ function collectDayShifts(dateStr, index) {
             ...f, id: `fx-${f.id}-${dateStr}`, date: dateStr, isFixed: true
         };
     }).filter(f => {
+        if (!f) return false;
         // 有給による上書きがある場合は除外
         if (leaveOverrideFixedIds.includes(f.id.replace(`fx-`, '').replace(`-${dateStr}`, ''))) {
             return false;
@@ -2449,20 +2452,23 @@ function showShiftPopover(s, event, barElement = null) {
 
     // 単日変更表示
     const overrideRow = document.getElementById('popoverOverrideRow');
+    // 「前日から開始」で作られた通常シフトか（夜勤明けの継続バーは元のシフトで判定）
+    const prevDayMove = !s.isFixed ? findPrevDayMoveOverride(displayShift) : null;
     if (overrideRow) {
-        overrideRow.style.display = s.hasOverride ? 'flex' : 'none';
+        overrideRow.style.display = (s.hasOverride || prevDayMove) ? 'flex' : 'none';
         const overrideBadge = overrideRow.querySelector('.override-badge');
         if (overrideBadge) {
-            overrideBadge.textContent = s.isDayOff ? '🏖️ この日のみ休日' : '📝 この日のみ変更済み';
+            overrideBadge.textContent = prevDayMove ? '📝 この日のみ変更済み（前日から開始）'
+                : (s.isDayOff ? '🏖️ この日のみ休日' : '📝 この日のみ変更済み');
         }
     }
 
     // 「この日のみ変更」ボタンの表示制御（固定シフトの場合のみ表示）
     const overrideBtn = document.getElementById('popoverOverrideBtn');
     if (overrideBtn) {
-        overrideBtn.style.display = s.isFixed ? 'inline-block' : 'none';
+        overrideBtn.style.display = (s.isFixed || prevDayMove) ? 'inline-block' : 'none';
         // すでに上書きがある場合はボタンテキストを変更
-        if (s.hasOverride) {
+        if (s.hasOverride || prevDayMove) {
             overrideBtn.textContent = '📝 単日変更を編集';
         } else {
             overrideBtn.textContent = '📝 この日のみ変更';
@@ -2638,7 +2644,7 @@ function updateMessageBar() {
 }
 
 // CRUD操作
-function addShift(d) { const s = { id: Date.now().toString(), ...d }; state.shifts.push(s); saveToFirebase('shifts', state.shifts); trackUsage('add_shift', d.name); }
+function addShift(d) { const s = { id: Date.now().toString(), ...d }; state.shifts.push(s); saveToFirebase('shifts', state.shifts); trackUsage('add_shift', d.name); return s.id; }
 
 // ========================================
 // シフト内タスク（業務内容）管理
@@ -2890,7 +2896,21 @@ function addFixedShift(d) {
     saveToFirebase('fixedShifts', state.fixedShifts); 
     trackUsage('add_shift', d.name); 
 }
-function deleteShift(id) { const shift = state.shifts.find(s => s.id === id); state.shifts = state.shifts.filter(s => s.id !== id); saveToFirebase('shifts', state.shifts); trackUsage('delete_shift', shift?.name); }
+function deleteShift(id) {
+    const shift = state.shifts.find(s => s.id === id);
+    state.shifts = state.shifts.filter(s => s.id !== id);
+    saveToFirebase('shifts', state.shifts);
+    // 「前日から開始」で作ったシフトを直接消した時は、元の日の上書きをただの休日に戻す
+    // （固定シフトが勝手に復活しないようにする）
+    if (shift && shift.movedFromOverrideId) {
+        const i = state.shiftOverrides.findIndex(o => o.id === shift.movedFromOverrideId && o.movedShiftId === id);
+        if (i >= 0) {
+            state.shiftOverrides[i] = { ...state.shiftOverrides[i], startsPrevDay: false, movedShiftId: null, updatedAt: new Date().toISOString() };
+            saveToFirebase('shiftOverrides', state.shiftOverrides);
+        }
+    }
+    trackUsage('delete_shift', shift?.name);
+}
 function deleteFixedShift(id) { const shift = state.fixedShifts.find(s => s.id === id); state.fixedShifts = state.fixedShifts.filter(s => s.id !== id); saveToFirebase('fixedShifts', state.fixedShifts); trackUsage('delete_shift', shift?.name); }
 function updateFixedShift(id, d) {
     const i = state.fixedShifts.findIndex(s => s.id === id);
@@ -2932,6 +2952,17 @@ function updateShiftOverride(id, d) {
 function deleteShiftOverride(id) {
     state.shiftOverrides = state.shiftOverrides.filter(o => o.id !== id);
     saveToFirebase('shiftOverrides', state.shiftOverrides);
+}
+// 「前日から開始」の単日上書きが有効か（前日に置いた通常シフトが実在する時だけ true）。
+// true の間は元の日の固定シフトを休日バーも出さずに隠す
+function isPrevDayMoveActive(override) {
+    return !!(override && override.startsPrevDay && override.movedShiftId &&
+        state.shifts.some(x => x.id === override.movedShiftId));
+}
+// 通常シフトが「前日から開始」で作られたものなら、結び付いた単日上書きを返す。なければ null
+function findPrevDayMoveOverride(shift) {
+    if (!shift || !shift.movedFromOverrideId) return null;
+    return state.shiftOverrides.find(o => o.id === shift.movedFromOverrideId && o.movedShiftId === shift.id) || null;
 }
 // シフトID（通常シフトのID、または固定シフトの仮想ID `fx-{固定ID}-{日付}`）から、その日のシフト内容を引く。
 // 固定シフトはその日の単日上書きがあれば上書き後の時間を返す。見つからなければ null
@@ -3506,6 +3537,9 @@ function getEmployeeShiftsForPeriod(employeeName, weeks, fromDate) {
                     if (!isOverridden) {
                         // 単日上書きがあるか確認
                         const override = state.shiftOverrides.find(o => o.fixedShiftId === f.id && o.date === dateStr);
+
+                        // 「前日から開始」に変更した日は前日の通常シフトとして数えるので、ここでは積まない
+                        if (isPrevDayMoveActive(override)) return;
 
                         // 休日上書きの場合は休日として追加
                         if (override && override.isDayOff) {
@@ -6308,31 +6342,49 @@ function initPdfExport() {
 // 単日上書き（この日のみ変更）機能
 // ========================================
 function openShiftOverrideModal(shift) {
-    // 固定シフトのIDを取得
-    const parts = shift.id.split('-');
-    const fixedShiftId = parts[1];
-    // 夜勤明けの継続バーから開いた場合はシフト起点日（前日）を対象にする
-    const dateStr = resolveShiftOriginDate(shift);
-    
+    let fixedShiftId, dateStr;
+    if (shift.isFixed) {
+        // 固定シフトのIDを取得
+        fixedShiftId = shift.id.split('-')[1];
+        // 夜勤明けの継続バーから開いた場合はシフト起点日（前日）を対象にする
+        dateStr = resolveShiftOriginDate(shift);
+    } else {
+        // 「前日から開始」で作られた通常シフト（継続バー含む）から開いた場合は、結び付いた上書きを対象にする
+        const orig = state.shifts.find(x => x.id === String(shift.id).replace(/^on-/, ''));
+        const linkedOverride = findPrevDayMoveOverride(orig);
+        if (!linkedOverride) return;
+        fixedShiftId = linkedOverride.fixedShiftId;
+        dateStr = linkedOverride.date;
+    }
+
     // 元の固定シフトを取得
     const fixedShift = state.fixedShifts.find(f => f.id === fixedShiftId);
     if (!fixedShift) return;
-    
+
     // 既存の上書きがあるか確認
-    const existingOverride = state.shiftOverrides.find(o => 
+    const existingOverride = state.shiftOverrides.find(o =>
         o.fixedShiftId === fixedShiftId && o.date === dateStr
     );
-    
-    const currentStartHour = existingOverride ? existingOverride.startHour : fixedShift.startHour;
-    const currentEndHour = existingOverride ? existingOverride.endHour : fixedShift.endHour;
-    const currentOvernight = existingOverride ? existingOverride.overnight : (fixedShift.overnight || false);
-    const currentIsDayOff = existingOverride ? (existingOverride.isDayOff || false) : false;
-    
+
+    // 「前日から開始」になっている場合は、前日に置いた通常シフトの時間を今の値として出す
+    const currentPrevDay = isPrevDayMoveActive(existingOverride);
+    const movedShift = currentPrevDay ? state.shifts.find(x => x.id === existingOverride.movedShiftId) : null;
+    const src = movedShift || existingOverride || fixedShift;
+
+    const currentStartHour = src.startHour;
+    const currentEndHour = src.endHour;
+    const currentOvernight = src.overnight || false;
+    const currentIsDayOff = existingOverride ? ((existingOverride.isDayOff || false) && !currentPrevDay) : false;
+
+    const prevDateObj = new Date(dateStr);
+    prevDateObj.setDate(prevDateObj.getDate() - 1);
+    const prevDateStr = formatDate(prevDateObj);
+
     // モーダル作成
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay category-modal-overlay active';
     overlay.id = 'overrideModalOverlay';
-    
+
     const hourOptions = Array.from({ length: 48 }, (_, i) => {
         const v = i * 0.5;
         return `<option value="${v}" ${v === currentStartHour ? 'selected' : ''}>${formatTime(v)}</option>`;
@@ -6342,7 +6394,7 @@ function openShiftOverrideModal(shift) {
         const v = i * 0.5;
         return `<option value="${v}" ${v === currentEndHour ? 'selected' : ''}>${formatTime(v)}</option>`;
     }).join('');
-    
+
     overlay.innerHTML = `
         <div class="modal category-modal" style="max-width: 400px;">
             <div class="modal-header">
@@ -6356,7 +6408,7 @@ function openShiftOverrideModal(shift) {
                         元の固定シフト: ${fixedShift.name} ${formatTime(fixedShift.startHour)}〜${formatTime(fixedShift.endHour)}
                     </p>
                 </div>
-                
+
                 <div class="form-group checkbox-group">
                     <label class="checkbox-label">
                         <input type="checkbox" id="overrideDayOff" ${currentIsDayOff ? 'checked' : ''} onchange="toggleOverrideDayOff()">
@@ -6365,28 +6417,37 @@ function openShiftOverrideModal(shift) {
                 </div>
 
                 <div id="overrideTimeFields" style="${currentIsDayOff ? 'display:none;' : ''}">
+                    <div class="form-group checkbox-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="overridePrevDay" data-date="${dateStr}" data-prev-date="${prevDateStr}" ${currentPrevDay ? 'checked' : ''} onchange="toggleOverridePrevDay()">
+                            <span>⏪ 前日（${formatOverrideMD(prevDateStr)}）から開始する</span>
+                        </label>
+                    </div>
+
                     <div class="form-group">
-                        <label>開始時刻</label>
-                        <select id="overrideStartHour" class="form-control">
+                        <label id="overrideStartLabel">開始時刻</label>
+                        <select id="overrideStartHour" class="form-control" onchange="updateOverridePrevDayHint()">
                             ${hourOptions}
                         </select>
                     </div>
 
                     <div class="form-group">
                         <label>終了時刻</label>
-                        <select id="overrideEndHour" class="form-control">
+                        <select id="overrideEndHour" class="form-control" onchange="updateOverridePrevDayHint()">
                             ${hourOptionsEnd}
                         </select>
                     </div>
 
+                    <p id="overridePrevDayHint" style="display:none; margin: 0 0 12px 0; font-size: 0.85rem; color: var(--text-secondary);"></p>
+
                     <div class="form-group checkbox-group">
                         <label class="checkbox-label">
-                            <input type="checkbox" id="overrideOvernight" ${currentOvernight ? 'checked' : ''}>
+                            <input type="checkbox" id="overrideOvernight" data-before="${(currentPrevDay ? (fixedShift.overnight || false) : currentOvernight) ? '1' : ''}" ${currentOvernight ? 'checked' : ''}>
                             <span>🌙 夜勤（翌日に跨ぐ）</span>
                         </label>
                     </div>
                 </div>
-                
+
                 ${existingOverride ? `
                 <div class="form-group" style="margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border-color);">
                     <button type="button" class="btn btn-outline-danger btn-sm" onclick="deleteOverrideAndClose('${existingOverride.id}')" style="width: 100%;">
@@ -6403,8 +6464,15 @@ function openShiftOverrideModal(shift) {
             </div>
         </div>
     `;
-    
+
     document.body.appendChild(overlay);
+    if (currentPrevDay) applyOverridePrevDayUI(true);
+}
+
+// 'YYYY-MM-DD' → 'M/D'
+function formatOverrideMD(dateStr) {
+    const p = dateStr.split('-');
+    return `${parseInt(p[1], 10)}/${parseInt(p[2], 10)}`;
 }
 
 function toggleOverrideDayOff() {
@@ -6412,6 +6480,48 @@ function toggleOverrideDayOff() {
     const timeFields = document.getElementById('overrideTimeFields');
     if (timeFields) {
         timeFields.style.display = isDayOff ? 'none' : '';
+    }
+}
+
+// 「前日から開始する」の切り替え。入れている間は必ず日をまたぐので夜勤チェックを固定する
+function toggleOverridePrevDay() {
+    const on = document.getElementById('overridePrevDay').checked;
+    const overnight = document.getElementById('overrideOvernight');
+    if (on) overnight.dataset.before = overnight.checked ? '1' : '';
+    applyOverridePrevDayUI(on);
+}
+
+function applyOverridePrevDayUI(on) {
+    const prevDay = document.getElementById('overridePrevDay');
+    const overnight = document.getElementById('overrideOvernight');
+    const label = document.getElementById('overrideStartLabel');
+    if (on) {
+        overnight.checked = true;
+        overnight.disabled = true;
+        label.textContent = `開始時刻（前日 ${formatOverrideMD(prevDay.dataset.prevDate)}）`;
+    } else {
+        overnight.disabled = false;
+        overnight.checked = overnight.dataset.before === '1';
+        label.textContent = '開始時刻';
+    }
+    updateOverridePrevDayHint();
+}
+
+// 「12/1 22:00 〜 12/2 8:00」の案内を出す（前日から開始の時だけ）
+function updateOverridePrevDayHint() {
+    const prevDay = document.getElementById('overridePrevDay');
+    const hint = document.getElementById('overridePrevDayHint');
+    if (!prevDay || !hint) return;
+    if (!prevDay.checked) { hint.style.display = 'none'; return; }
+    const startHour = parseFloat(document.getElementById('overrideStartHour').value);
+    const endHour = parseFloat(document.getElementById('overrideEndHour').value);
+    hint.style.display = '';
+    if (startHour <= endHour) {
+        hint.style.color = 'var(--danger, #e53935)';
+        hint.textContent = '⚠️ 前日から開始する時は、開始時刻を終了時刻より遅い時刻にしてください（例: 22:00〜8:00）';
+    } else {
+        hint.style.color = 'var(--text-secondary)';
+        hint.textContent = `🕒 ${formatOverrideMD(prevDay.dataset.prevDate)} ${formatTime(startHour)} 〜 ${formatOverrideMD(prevDay.dataset.date)} ${formatTime(endHour)}`;
     }
 }
 
@@ -6426,30 +6536,67 @@ function saveShiftOverride(fixedShiftId, dateStr, existingOverrideId) {
     const isDayOff = document.getElementById('overrideDayOff').checked;
     const startHour = parseFloat(document.getElementById('overrideStartHour').value);
     const endHour = parseFloat(document.getElementById('overrideEndHour').value);
-    const overnight = document.getElementById('overrideOvernight').checked;
+    const startsPrevDay = !isDayOff && document.getElementById('overridePrevDay').checked;
+    const overnight = startsPrevDay ? true : document.getElementById('overrideOvernight').checked;
 
-    const overrideData = {
-        fixedShiftId,
-        date: dateStr,
-        startHour,
-        endHour,
-        overnight,
-        isDayOff
-    };
-    
-    if (existingOverrideId) {
-        updateShiftOverride(existingOverrideId, overrideData);
+    const existing = existingOverrideId ? state.shiftOverrides.find(o => o.id === existingOverrideId) : null;
+    // 以前の「前日から開始」で前日に置いた通常シフト（あれば）
+    const linked = (existing && existing.movedShiftId) ? state.shifts.find(x => x.id === existing.movedShiftId) : null;
+
+    if (startsPrevDay) {
+        // 前日から開始: 元の日の固定シフトは止め、前日に通常の夜勤シフトを置く
+        const fixedShift = state.fixedShifts.find(f => f.id === fixedShiftId);
+        if (!fixedShift) return;
+        if (startHour <= endHour) {
+            alert('前日から開始する時は、開始時刻を終了時刻より遅い時刻にしてください。\n（例: 22:00〜8:00）');
+            return;
+        }
+        const prevDateObj = new Date(dateStr);
+        prevDateObj.setDate(prevDateObj.getDate() - 1);
+        const prevDateStr = formatDate(prevDateObj);
+
+        const overrideId = existingOverrideId || Date.now().toString();
+        const shiftData = { date: prevDateStr, name: fixedShift.name, color: fixedShift.color, startHour, endHour, overnight: true };
+        let movedShiftId;
+        if (linked) {
+            movedShiftId = linked.id;
+            updateShift(linked.id, shiftData);
+        } else {
+            // 業務内容は開始日が1日前にずれるので時刻を24時間後ろへ送る（翌12時＝36を超える分は引き継がない）
+            const tasks = (fixedShift.tasks || [])
+                .filter(t => t.endHour + 24 <= 36)
+                .map(t => ({ ...t, startHour: t.startHour + 24, endHour: t.endHour + 24 }));
+            if (tasks.length) shiftData.tasks = tasks;
+            movedShiftId = addShift({ ...shiftData, movedFromOverrideId: overrideId });
+        }
+        const overrideData = { fixedShiftId, date: dateStr, startHour, endHour, overnight: true, isDayOff: true, startsPrevDay: true, movedShiftId };
+        if (existingOverrideId) {
+            updateShiftOverride(existingOverrideId, overrideData);
+        } else {
+            addShiftOverride({ id: overrideId, ...overrideData });
+        }
     } else {
-        addShiftOverride(overrideData);
+        const overrideData = { fixedShiftId, date: dateStr, startHour, endHour, overnight, isDayOff, startsPrevDay: false, movedShiftId: null };
+        if (existingOverrideId) {
+            updateShiftOverride(existingOverrideId, overrideData);
+        } else {
+            addShiftOverride(overrideData);
+        }
+        // 「前日から開始」をやめた時は、前日に置いた通常シフトを消す（上書きの結び付きは上で外してある）
+        if (linked) deleteShift(linked.id);
     }
-    
+
     closeOverrideModal();
     render();
 }
 
 function deleteOverrideAndClose(overrideId) {
     if (confirm('単日変更を削除しますか？\n元の固定シフトの時間に戻ります。')) {
+        const override = state.shiftOverrides.find(o => o.id === overrideId);
+        const linkedId = override && override.movedShiftId;
         deleteShiftOverride(overrideId);
+        // 「前日から開始」で前日に置いた通常シフトも一緒に消す
+        if (linkedId && state.shifts.some(x => x.id === linkedId)) deleteShift(linkedId);
         closeOverrideModal();
         render();
     }
@@ -6801,8 +6948,11 @@ function initPopoverEvents() {
     // 「この日のみ変更」ボタン
     const overrideBtn = document.getElementById('popoverOverrideBtn');
     const handleOverride = () => {
-        if (state.currentPopoverShift && state.currentPopoverShift.isFixed) {
-            const s = state.currentPopoverShift;
+        const cur = state.currentPopoverShift;
+        // 固定シフト、または「前日から開始」で作られた通常シフト（継続バー含む）から開ける
+        const curOrig = (cur && !cur.isFixed) ? state.shifts.find(x => x.id === String(cur.id).replace(/^on-/, '')) : null;
+        if (cur && (cur.isFixed || findPrevDayMoveOverride(curOrig))) {
+            const s = cur;
             closeShiftPopover();
             setTimeout(() => {
                 openShiftOverrideModal(s);
