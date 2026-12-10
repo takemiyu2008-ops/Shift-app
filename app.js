@@ -14669,7 +14669,7 @@ function saveLaborWages() {
 //   お客様の予約票（氏名・電話番号が写る）の写真を扱うので、対象外の人の端末にはデータを一切読み込まない
 //   （dataRefKeys には入れない。対象者と確かめてから once で読む）
 // - reservationItems  : 予約商品・お知らせ（商品名、予約締切日、受渡日、重要度、メモ）
-// - reservationOrders : お客様のご予約（商品、受渡日、数量、メモ、受渡済み、photos{pid:{thumb,order}}＝一覧用の小さな画像）
+// - reservationOrders : お客様のご予約（商品、受渡日、受付日、数量、メモ、受渡済み、photos{pid:{thumb,order}}＝一覧用の小さな画像）
 // - reservationPhotos : 予約票の写真の本体（{ご予約id}/{pid}）。1件に複数枚。開いたご予約の分だけ読む
 // - 氏名や連絡先は文字では持たない。写真で確認する
 // - 保存は1件ずつの個別書き込み。saveToFirebase（全件上書き）は使わない
@@ -14855,7 +14855,7 @@ function rsvOrderCardHtml(o, manage) {
         ${photo}
         <div class="rsv-order-body">
             <div class="rsv-top"><div class="rsv-title">${spEscape(o.product)} × ${Number(o.qty) || 1}</div>${o.done ? '<span class="rsv-badge rsv-badge-done">受渡済み</span>' : ''}</div>
-            <div class="rsv-dates"><span>受渡 <b>${spDateLabel(o.pickup)}</b>${rsvPickupHtml(o)}</span></div>
+            <div class="rsv-dates"><span>受渡 <b>${spDateLabel(o.pickup)}</b>${rsvPickupHtml(o)}</span>${spParseDate(o.received) ? `<span>受付 <b>${spDateLabel(o.received)}</b></span>` : ''}</div>
             ${o.memo ? `<div class="rsv-memo">${spEscape(o.memo)}</div>` : ''}
             ${manage && o.updatedBy ? `<div class="rsv-meta">登録: ${spEscape(o.updatedBy)}</div>` : ''}
             ${actions}
@@ -15196,6 +15196,7 @@ function rsvOpenOrderForm(id) {
                 <div class="form-group"><label>受渡日 <span class="rsv-req">*</span><input type="date" name="pickup" value="${spEscape(o ? o.pickup : (rsvSub === 'calendar' ? rsvCalDay : ''))}"></label></div>
                 <div class="form-group"><label>数量<input type="number" name="qty" min="1" max="999" step="1" inputmode="numeric" value="${o ? Number(o.qty) || 1 : 1}"></label></div>
             </div>
+            <div class="form-group"><label>受付日（予約を受けた日・対応日）<input type="date" name="received" value="${spEscape(o ? o.received || '' : rsvIso(new Date()))}"></label></div>
             <div class="form-group"><label>メモ（受取の時間帯、支払い済み など）<textarea name="memo" maxlength="300" rows="3">${spEscape(o ? o.memo || '' : '')}</textarea></label></div>
             <p class="rsv-error" role="alert"></p>
             <div class="modal-actions">
@@ -15265,12 +15266,16 @@ function rsvSaveOrder(form, existing) {
     if (!product) return rsvFormError(form, '商品を入力してください。', 'product');
     if (!RSV_DATE_PATTERN.test(pickup) || !spParseDate(pickup)) return rsvFormError(form, '受渡日を入力してください。', 'pickup');
     if (!Number.isInteger(qty) || qty < 1 || qty > 999) return rsvFormError(form, '数量は1〜999で入力してください。', 'qty');
+    // 受付日は空でもよい（以前に登録した分や、受けた日が分からない分のため）
+    const received = String(fd.get('received') || '');
+    if (received && (!RSV_DATE_PATTERN.test(received) || !spParseDate(received))) return rsvFormError(form, '受付日を正しく入力してください。', 'received');
+    if (received && received > pickup) return rsvFormError(form, '受付日が受渡日より後になっています。', 'received');
     const id = existing ? existing.id : rsvNewId('ro-');
     const list = form.rsvPhotos.slice(0, RSV_MAX_PHOTOS);
     const added = list.filter(p => p.image);
     const removed = existing ? rsvPhotoList(existing).filter(p => !list.some(x => x.pid === p.pid)) : [];
     const order = {
-        id, product, pickup, qty,
+        id, product, pickup, qty, received,
         memo: String(fd.get('memo') || '').trim().slice(0, 300),
         done: !!(existing && existing.done),
         hasPhoto: list.length > 0,
