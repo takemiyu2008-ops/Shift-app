@@ -1138,7 +1138,7 @@ function getMonthDay(date) {
 }
 function getDayOfWeek(str) { return new Date(str).getDay(); }
 
-// 時刻をフォーマットするヘルパー関数（30分単位対応）
+// 時刻をフォーマットするヘルパー関数（15分単位対応）
 function formatTime(val) {
     const hours = Math.floor(val);
     const mins = Math.round((val - hours) * 60);
@@ -2751,11 +2751,11 @@ function populateTaskTimeSelects(shiftStart, shiftEnd) {
     var startCount = 0;
     var endCount = 0;
 
-    for (var h = rangeStart; h <= rangeEnd; h += 0.5) {
+    for (var h = rangeStart; h <= rangeEnd; h += 0.25) {
         var displayH = h >= 24 ? h - 24 : h;
         var prefix = h >= 24 ? '翌' : '';
         var hh = Math.floor(displayH);
-        var mm = (displayH % 1 === 0.5) ? '30' : '00';
+        var mm = String(Math.round((displayH - hh) * 60)).padStart(2, '0');
         var label = prefix + hh + ':' + mm;
 
         if (h < rangeEnd) {
@@ -2784,8 +2784,8 @@ function populateTaskTimeSelects(shiftStart, shiftEnd) {
     if (defaultEndIdx >= 0) {
         endSel.selectedIndex = Math.min(defaultEndIdx, endSel.options.length - 1);
     } else if (endSel.options.length > 0) {
-        // シフト開始から3つ先（1.5時間後）をデフォルトに
-        var targetEndIdx = (defaultStartIdx >= 0 ? defaultStartIdx + 3 : 2);
+        // シフト開始から6つ先（15分刻みで1.5時間後）をデフォルトに
+        var targetEndIdx = (defaultStartIdx >= 0 ? defaultStartIdx + 6 : 5);
         endSel.selectedIndex = Math.min(targetEndIdx, endSel.options.length - 1);
     }
 }
@@ -2822,7 +2822,7 @@ function formatTaskTime(h) {
     var displayH = h >= 24 ? h - 24 : h;
     var prefix = h >= 24 ? '翌' : '';
     var hh = Math.floor(displayH);
-    var mm = (displayH % 1 === 0.5) ? '30' : '00';
+    var mm = String(Math.round((displayH - hh) * 60)).padStart(2, '0');
     return prefix + hh + ':' + mm;
 }
 
@@ -3236,13 +3236,13 @@ function updateHolidayTimeOptions() {
     
     // 開始時刻の選択肢を生成
     startSelect.innerHTML = '<option value="">シフト開始時刻</option>';
-    for (let h = shiftData.startHour; h < shiftData.endHour; h += 0.5) {
+    for (let h = shiftData.startHour; h < shiftData.endHour; h += 0.25) {
         startSelect.innerHTML += `<option value="${h}">${formatTime(h)}</option>`;
     }
     
     // 終了時刻の選択肢を生成
     endSelect.innerHTML = '<option value="">シフト終了時刻</option>';
-    for (let h = shiftData.startHour + 0.5; h <= shiftData.endHour; h += 0.5) {
+    for (let h = shiftData.startHour + 0.25; h <= shiftData.endHour; h += 0.25) {
         endSelect.innerHTML += `<option value="${h}">${formatTime(h)}</option>`;
     }
 }
@@ -5492,11 +5492,11 @@ function updateSwapShiftOptions(applicantName) {
     }
 }
 
-// 時刻選択肢（30分単位）
+// 時刻選択肢（15分単位）
 function initTimeSelects() {
-    [{ id: 'shiftStart', max: 23.5 }, { id: 'shiftEnd', min: 0.5, max: 24 }, { id: 'changeStart', max: 23.5 }, { id: 'changeEnd', min: 0.5, max: 24 }].forEach(({ id, min = 0, max }) => {
+    [{ id: 'shiftStart', max: 23.75 }, { id: 'shiftEnd', min: 0.25, max: 24 }, { id: 'changeStart', max: 23.75 }, { id: 'changeEnd', min: 0.25, max: 24 }].forEach(({ id, min = 0, max }) => {
         const s = document.getElementById(id); if (!s) return;
-        for (let i = min; i <= max; i += 0.5) {
+        for (let i = min; i <= max; i += 0.25) {
             const o = document.createElement('option');
             o.value = i;
             o.textContent = formatTime(i);
@@ -6385,13 +6385,13 @@ function openShiftOverrideModal(shift) {
     overlay.className = 'modal-overlay category-modal-overlay active';
     overlay.id = 'overrideModalOverlay';
 
-    const hourOptions = Array.from({ length: 48 }, (_, i) => {
-        const v = i * 0.5;
+    const hourOptions = Array.from({ length: 96 }, (_, i) => {
+        const v = i * 0.25;
         return `<option value="${v}" ${v === currentStartHour ? 'selected' : ''}>${formatTime(v)}</option>`;
     }).join('');
 
-    const hourOptionsEnd = Array.from({ length: 48 }, (_, i) => {
-        const v = i * 0.5;
+    const hourOptionsEnd = Array.from({ length: 96 }, (_, i) => {
+        const v = i * 0.25;
         return `<option value="${v}" ${v === currentEndHour ? 'selected' : ''}>${formatTime(v)}</option>`;
     }).join('');
 
