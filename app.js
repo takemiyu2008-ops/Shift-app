@@ -218,6 +218,13 @@ const AUTO_ADMIN_STAFF_IDS = ['392'];
 // ※ firebase_rules.json の wages と dailySales にも同じ番号を直書きしている。変える時はルールも直して再デプロイすること。
 const LABOR_COST_STAFF_IDS = ['392', '260'];
 
+// 予約情報（予約商品・お知らせ／お客様のご予約と予約票の写真）を見られる従業員番号と、書ける従業員番号。
+// 見られるのは篠原(392)・橋本(260)・関口(062)の3名だけ。書けるのは篠原・橋本の2名だけ。
+// ※ firebase_rules.json の reservationItems / reservationOrders / reservationPhotos にも同じ番号を直書きしている。
+//    変える時はルールも直して再デプロイすること。
+const RESERVATION_VIEWER_STAFF_IDS = ['392', '260', '062'];
+const RESERVATION_EDITOR_STAFF_IDS = ['392', '260'];
+
 // 従業員番号をメールアドレスに変換
 function staffIdToEmail(staffId) {
     return staffId + '@staff.local';
@@ -356,9 +363,12 @@ auth.onAuthStateChanged((user) => {
                 // 販売記録アルバムを見られる人かどうかを確認し、該当者にだけ欄を出す
                 initSalesPhotoAccess();
                 applyLaborCostAccess();
+                applyReservationAccess();
 
                 // 本当のログイン時だけ、未読のお知らせをポップアップ表示（リロードでは出さない）
                 if (isFreshLogin) showLoginAnnouncements(user.uid, userData);
+                // 予約情報は対象の3名にだけ、ログインのたびに出す（お知らせの手前に重ねて開く）
+                if (isFreshLogin) showLoginReservationInfo();
 
                 // 無操作・離席の自動ログアウト監視を開始
                 startAutoLogoutWatch();
@@ -418,6 +428,7 @@ auth.onAuthStateChanged((user) => {
         if (dataListenersAttached && typeof detachDataListeners === 'function') detachDataListeners();
         if (typeof resetSalesPhotos === 'function') resetSalesPhotos();
         if (typeof resetLaborCost === 'function') resetLaborCost();
+        if (typeof resetReservations === 'function') resetReservations();
 
         clearLoginRecorded();
 
@@ -14650,3 +14661,587 @@ function saveLaborWages() {
             showToast('保存できませんでした', 'error');
         });
 }
+
+// ========================================
+// 予約情報（予約商品・お知らせ ／ お客様のご予約）
+// 見られるのは RESERVATION_VIEWER_STAFF_IDS の3名だけ、書けるのは RESERVATION_EDITOR_STAFF_IDS の2名だけ。
+// - 画面で隠すだけでなく、firebase_rules.json の reservation* 3キーでも同じ番号で守っている。
+//   お客様の予約票（氏名・電話番号が写る）の写真を扱うので、対象外の人の端末にはデータを一切読み込まない
+//   （dataRefKeys には入れない。対象者と確かめてから once で読む）
+// - reservationItems  : 予約商品・お知らせ（商品名、予約締切日、受渡日、重要度、メモ）
+// - reservationOrders : お客様のご予約（商品、受渡日、数量、メモ、受渡済み、一覧用の小さな画像）
+// - reservationPhotos : 予約票の写真の本体。開いた1枚だけ読む
+// - 氏名や連絡先は文字では持たない。写真で確認する
+// - 保存は1件ずつの個別書き込み。saveToFirebase（全件上書き）は使わない
+// - 対象の3名には、ログインのたびに「直近の受渡」と期限内の予約商品をポップアップで出す
+// ========================================
+const RSV_ITEM_ID_PATTERN = /^ri-[a-z0-9]+$/;
+const RSV_ORDER_ID_PATTERN = /^ro-[a-z0-9]+$/;
+const RSV_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const RSV_SOON_DAYS = 3;          // ログイン時に出す「直近の受渡」の範囲（日）
+const RSV_PHOTO_MAX_EDGE = 1600;  // 予約票の文字が拡大して読める大きさ
+const RSV_THUMB_EDGE = 160;       // 一覧用の小さな画像
+
+let rsvItems = [];
+let rsvOrders = [];
+let rsvSub = 'orders';            // 一覧画面の切替: orders / items
+let rsvShowDone = false;
+let rsvPanel = null;              // 開いている一覧画面（無ければ null）
+
+function isReservationViewer() {
+    return RESERVATION_VIEWER_STAFF_IDS.includes(getCurrentStaffId() || '');
+}
+
+function isReservationEditor() {
+    return RESERVATION_EDITOR_STAFF_IDS.includes(getCurrentStaffId() || '');
+}
+
+// ログイン確定後に呼ぶ。対象の3名にだけヘッダーの「予約情報」ボタンを出す
+function applyReservationAccess() {
+    const btn = document.getElementById('reservationBtn');
+    if (btn) btn.style.display = isReservationViewer() ? '' : 'none';
+}
+
+// ログアウト時の後始末。次にログインした人へ前の人のデータや開いた画面を残さない
+function resetReservations() {
+    const btn = document.getElementById('reservationBtn');
+    if (btn) btn.style.display = 'none';
+    document.querySelectorAll('.rsv-overlay').forEach(el => el.remove());
+    rsvItems = [];
+    rsvOrders = [];
+    rsvSub = 'orders';
+    rsvShowDone = false;
+    rsvPanel = null;
+}
+
+function rsvNewId(prefix) {
+    return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+function rsvEditorName() {
+    return (currentUserData && (currentUserData.displayName || currentUserData.staffId)) || '';
+}
+
+// 今日から何日後か（過ぎていれば負）。日付として読めなければ null
+function rsvDaysLeft(str) {
+    const d = spParseDate(str);
+    if (!d) return null;
+    const t = new Date();
+    t.setHours(0, 0, 0, 0);
+    return Math.round((d - t) / 86400000);
+}
+
+// 対象者の時だけ読む。読めたら true
+function rsvLoad() {
+    if (!currentUser || !isReservationViewer()) return Promise.resolve(false);
+    const uid = currentUser.uid;
+    return Promise.all([
+        database.ref('reservationItems').once('value'),
+        database.ref('reservationOrders').once('value')
+    ]).then(([itemSnap, orderSnap]) => {
+        // 読み込み中にログアウト・別ユーザーへ切り替わっていたら反映しない
+        if (!currentUser || currentUser.uid !== uid) return false;
+        rsvItems = Object.values(itemSnap.val() || {})
+            .filter(it => it && RSV_ITEM_ID_PATTERN.test(it.id || '') && typeof it.title === 'string');
+        rsvOrders = Object.values(orderSnap.val() || {})
+            .filter(o => o && RSV_ORDER_ID_PATTERN.test(o.id || '') && typeof o.product === 'string' && RSV_DATE_PATTERN.test(o.pickup || ''));
+        return true;
+    });
+}
+
+// 重要 → 締切の近い順（締切なしは後ろ）
+function rsvSortedItems(list) {
+    return list.slice().sort((a, b) => {
+        if ((a.priority === 'high') !== (b.priority === 'high')) return a.priority === 'high' ? -1 : 1;
+        if (!a.deadline || !b.deadline) return a.deadline ? -1 : (b.deadline ? 1 : 0);
+        return a.deadline.localeCompare(b.deadline);
+    });
+}
+
+// 受渡日（無ければ締切日）を過ぎた商品・お知らせはログイン時に出さない
+function rsvActiveItems(list) {
+    return list.filter(it => {
+        const left = rsvDaysLeft(it.pickup || it.deadline);
+        return left === null || left >= 0;
+    });
+}
+
+// 受渡前 → 受渡日の早い順
+function rsvSortedOrders(list) {
+    return list.slice().sort((a, b) => {
+        if (!!a.done !== !!b.done) return a.done ? 1 : -1;
+        return a.pickup.localeCompare(b.pickup);
+    });
+}
+
+// ログイン時に出すご予約: 受渡前で、受渡日が RSV_SOON_DAYS 日以内（過ぎたのに未受渡のものも含む）
+function rsvSoonOrders() {
+    return rsvSortedOrders(rsvOrders.filter(o => !o.done && rsvDaysLeft(o.pickup) <= RSV_SOON_DAYS));
+}
+
+function rsvDeadlineHtml(str) {
+    const n = rsvDaysLeft(str);
+    if (n === null) return '';
+    if (n < 0) return '<span class="rsv-left rsv-left-far">締切済み</span>';
+    if (n === 0) return '<span class="rsv-left rsv-left-soon">今日まで</span>';
+    return `<span class="rsv-left ${n <= 3 ? 'rsv-left-soon' : n <= 7 ? 'rsv-left-near' : 'rsv-left-far'}">あと${n}日</span>`;
+}
+
+function rsvPickupHtml(o) {
+    if (o.done) return '';
+    const n = rsvDaysLeft(o.pickup);
+    if (n < 0) return '<span class="rsv-left rsv-left-soon">受渡日を過ぎています</span>';
+    if (n === 0) return '<span class="rsv-left rsv-left-soon">今日</span>';
+    if (n === 1) return '<span class="rsv-left rsv-left-near">明日</span>';
+    return `<span class="rsv-left ${n <= RSV_SOON_DAYS ? 'rsv-left-near' : 'rsv-left-far'}">あと${n}日</span>`;
+}
+
+// manage: 一覧画面用（更新者と、編集できる人には操作ボタンを出す）
+function rsvItemCardHtml(it, manage) {
+    const dates = [];
+    if (spParseDate(it.deadline)) dates.push(`<span>予約締切 <b>${spDateLabel(it.deadline)}</b>${rsvDeadlineHtml(it.deadline)}</span>`);
+    if (spParseDate(it.pickup)) dates.push(`<span>受渡 <b>${spDateLabel(it.pickup)}</b></span>`);
+    const actions = manage && isReservationEditor()
+        ? `<div class="rsv-actions">
+               <button type="button" class="btn btn-secondary btn-sm" data-rsv="item-edit" data-id="${it.id}">編集</button>
+               <button type="button" class="btn btn-danger btn-sm" data-rsv="item-del" data-id="${it.id}">削除</button>
+           </div>` : '';
+    return `<div class="rsv-card${it.priority === 'high' ? ' is-high' : ''}">
+        <div class="rsv-top"><div class="rsv-title">${spEscape(it.title)}</div>${it.priority === 'high' ? '<span class="rsv-badge rsv-badge-high">重要</span>' : ''}</div>
+        ${dates.length ? `<div class="rsv-dates">${dates.join('')}</div>` : ''}
+        ${it.memo ? `<div class="rsv-memo">${spEscape(it.memo)}</div>` : ''}
+        ${manage && it.updatedBy ? `<div class="rsv-meta">最終更新: ${spEscape(it.updatedBy)}</div>` : ''}
+        ${actions}
+    </div>`;
+}
+
+function rsvOrderCardHtml(o, manage) {
+    const overdue = !o.done && rsvDaysLeft(o.pickup) < 0;
+    const thumb = spSafeImage(o.thumb);
+    const photo = o.hasPhoto && thumb
+        ? `<button type="button" class="rsv-thumb" data-rsv="photo" data-id="${o.id}" aria-label="予約票の写真を大きく見る"><img src="${thumb}" alt=""></button>`
+        : '<div class="rsv-thumb">写真<br>なし</div>';
+    const actions = manage && isReservationEditor()
+        ? `<div class="rsv-actions">
+               <button type="button" class="btn ${o.done ? 'btn-secondary' : 'btn-success'} btn-sm" data-rsv="order-done" data-id="${o.id}">${o.done ? '受渡前に戻す' : '受渡済みにする'}</button>
+               <button type="button" class="btn btn-secondary btn-sm" data-rsv="order-edit" data-id="${o.id}">編集</button>
+               <button type="button" class="btn btn-danger btn-sm" data-rsv="order-del" data-id="${o.id}">削除</button>
+           </div>` : '';
+    return `<div class="rsv-card${overdue ? ' is-high' : ''}${o.done ? ' is-done' : ''}"><div class="rsv-order-row">
+        ${photo}
+        <div class="rsv-order-body">
+            <div class="rsv-top"><div class="rsv-title">${spEscape(o.product)} × ${Number(o.qty) || 1}</div>${o.done ? '<span class="rsv-badge rsv-badge-done">受渡済み</span>' : ''}</div>
+            <div class="rsv-dates"><span>受渡 <b>${spDateLabel(o.pickup)}</b>${rsvPickupHtml(o)}</span></div>
+            ${o.memo ? `<div class="rsv-memo">${spEscape(o.memo)}</div>` : ''}
+            ${manage && o.updatedBy ? `<div class="rsv-meta">登録: ${spEscape(o.updatedBy)}</div>` : ''}
+            ${actions}
+        </div>
+    </div></div>`;
+}
+
+// 予約情報の画面はすべてここで作る。入力途中の内容を誤タップで失わないよう、背景タップでは閉じない
+function rsvOpenOverlay(innerHtml) {
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay rsv-overlay active';
+    overlay.innerHTML = innerHtml;
+    overlay.addEventListener('click', rsvHandleClick);
+    document.body.appendChild(overlay);
+    return overlay;
+}
+
+function rsvCloseOverlay(overlay) {
+    if (!overlay) return;
+    if (overlay === rsvPanel) rsvPanel = null;
+    overlay.remove();
+}
+
+// 予約情報の画面の中のボタンは data-rsv で振り分ける
+function rsvHandleClick(e) {
+    const el = e.target.closest('[data-rsv]');
+    if (!el || !isReservationViewer()) return;
+    const overlay = e.currentTarget;
+    const id = el.dataset.id || '';
+    const act = el.dataset.rsv;
+    if (act === 'close') return rsvCloseOverlay(overlay);
+    if (act === 'photo') return rsvOpenPhoto(id);
+    if (act === 'sub') { rsvSub = el.dataset.sub === 'items' ? 'items' : 'orders'; return rsvRenderPanel(); }
+    if (!isReservationEditor()) return;
+    if (act === 'item-add') return rsvOpenItemForm(null);
+    if (act === 'item-edit') return rsvOpenItemForm(id);
+    if (act === 'item-del') return rsvDeleteItem(id);
+    if (act === 'order-add') return rsvOpenOrderForm(null);
+    if (act === 'order-edit') return rsvOpenOrderForm(id);
+    if (act === 'order-del') return rsvDeleteOrder(id);
+    if (act === 'order-done') return rsvToggleDone(id);
+    if (act === 'photo-del') return rsvDeletePhoto(id, overlay);
+    if (act === 'photo-clear') return rsvClearFormPhoto(overlay);
+}
+
+// ログイン直後: 対象の3名にだけ、直近の受渡と期限内の予約商品を出す。0件なら何もしない
+function showLoginReservationInfo() {
+    if (!isReservationViewer()) return;
+    rsvLoad().then(ok => {
+        if (!ok) return;
+        const soon = rsvSoonOrders();
+        const items = rsvSortedItems(rsvActiveItems(rsvItems));
+        if (soon.length === 0 && items.length === 0) return;
+        const sections = [];
+        if (soon.length) sections.push(`<div class="rsv-section-head">お客様のご予約 ／ 直近の受渡（${RSV_SOON_DAYS}日以内）</div><div class="rsv-list">${soon.map(o => rsvOrderCardHtml(o, false)).join('')}</div>`);
+        if (items.length) sections.push(`<div class="rsv-section-head">予約商品・お知らせ</div><div class="rsv-list">${items.map(it => rsvItemCardHtml(it, false)).join('')}</div>`);
+        rsvOpenOverlay(`<div class="modal rsv-modal" role="dialog" aria-modal="true" aria-label="予約関連のお知らせ">
+            <div class="modal-header"><h2 class="modal-title">📌 予約関連のお知らせ</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
+            <div class="modal-body">
+                ${sections.join('')}
+                <div class="modal-actions"><button type="button" class="btn btn-primary" data-rsv="close">確認しました</button></div>
+            </div>
+        </div>`);
+    }).catch(err => console.error('予約情報の取得に失敗:', err));
+}
+
+// ヘッダーの「予約情報」ボタン: 一覧画面を開く（開くたびに読み直す）
+function openReservationPanel() {
+    if (!isReservationViewer() || rsvPanel) return;
+    rsvPanel = rsvOpenOverlay(`<div class="modal modal-lg rsv-modal" role="dialog" aria-modal="true" aria-label="予約情報">
+        <div class="modal-header"><h2 class="modal-title">📌 予約情報</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
+        <div class="modal-body rsv-panel-body"><div class="rsv-empty">読み込み中…</div></div>
+    </div>`);
+    rsvPanel.addEventListener('change', e => {
+        if (e.target.matches('[data-rsv-toggle="done"]')) { rsvShowDone = e.target.checked; rsvRenderPanel(); }
+    });
+    rsvLoad().then(ok => {
+        if (ok) rsvRenderPanel();
+        else resetReservations();
+    }).catch(err => {
+        console.error('予約情報の取得に失敗:', err);
+        const body = rsvPanel && rsvPanel.querySelector('.rsv-panel-body');
+        if (body) body.innerHTML = '<div class="rsv-empty">読み込めませんでした。通信状況を確認して、開き直してください。</div>';
+    });
+}
+
+function rsvRenderPanel() {
+    const body = rsvPanel && rsvPanel.querySelector('.rsv-panel-body');
+    if (!body) return;
+    const canEdit = isReservationEditor();
+    const openCount = rsvOrders.filter(o => !o.done).length;
+    let html = `<div class="rsv-tabs" role="tablist">
+        <button type="button" role="tab" data-rsv="sub" data-sub="orders" aria-selected="${rsvSub === 'orders'}">お客様のご予約<span class="rsv-count">${openCount}</span></button>
+        <button type="button" role="tab" data-rsv="sub" data-sub="items" aria-selected="${rsvSub === 'items'}">予約商品・お知らせ<span class="rsv-count">${rsvItems.length}</span></button>
+    </div>`;
+    if (!canEdit) html += '<p class="rsv-sub-note">閲覧のみです。追加・修正は篠原か橋本に依頼してください。</p>';
+    if (rsvSub === 'orders') {
+        const list = rsvSortedOrders(rsvOrders.filter(o => rsvShowDone || !o.done));
+        html += `<div class="rsv-list-head">
+            <label class="rsv-check"><input type="checkbox" data-rsv-toggle="done"${rsvShowDone ? ' checked' : ''}> 受渡済みも表示する</label>
+            ${canEdit ? '<button type="button" class="btn btn-primary" data-rsv="order-add">＋ ご予約を追加</button>' : ''}
+        </div>`;
+        html += list.length
+            ? `<div class="rsv-list">${list.map(o => rsvOrderCardHtml(o, true)).join('')}</div>`
+            : `<div class="rsv-empty">${rsvOrders.length ? '受渡前のご予約はありません。' : 'まだ登録がありません。'}</div>`;
+    } else {
+        const list = rsvSortedItems(rsvItems);
+        html += `<div class="rsv-list-head"><span></span>${canEdit ? '<button type="button" class="btn btn-primary" data-rsv="item-add">＋ 追加</button>' : ''}</div>`;
+        html += list.length
+            ? `<div class="rsv-list">${list.map(it => rsvItemCardHtml(it, true)).join('')}</div>`
+            : '<div class="rsv-empty">まだ登録がありません。</div>';
+    }
+    body.innerHTML = html;
+}
+
+// フォームの二重送信を防ぎつつ保存する。失敗時はトーストを出してフォームを開いたままにする
+function rsvSubmit(form, work, doneMessage) {
+    if (form.dataset.busy) return;
+    form.dataset.busy = '1';
+    const button = form.querySelector('button[type="submit"]');
+    if (button) button.disabled = true;
+    work().then(() => {
+        rsvCloseOverlay(form.closest('.rsv-overlay'));
+        rsvRenderPanel();
+        showToast(doneMessage);
+    }).catch(err => {
+        console.error('予約情報の保存に失敗:', err);
+        delete form.dataset.busy;
+        if (button) button.disabled = false;
+        showToast('保存できませんでした', 'error');
+    });
+}
+
+function rsvFormError(form, message, fieldName) {
+    form.querySelector('.rsv-error').textContent = message;
+    const field = fieldName && form.elements[fieldName];
+    if (field && field.focus) field.focus();
+}
+
+// ---- 予約商品・お知らせ ----
+function rsvOpenItemForm(id) {
+    if (!isReservationEditor()) return;
+    const it = id ? rsvItems.find(x => x.id === id) : null;
+    if (id && !it) return;
+    const overlay = rsvOpenOverlay(`<form class="modal rsv-modal rsv-form" novalidate>
+        <div class="modal-header"><h2 class="modal-title">${it ? '予約商品・お知らせを編集' : '予約商品・お知らせを追加'}</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
+        <div class="modal-body">
+            <div class="form-group"><label>商品名・件名 <span class="rsv-req">*</span><input type="text" name="title" maxlength="60" placeholder="例: クリスマスケーキ" value="${spEscape(it ? it.title : '')}"></label></div>
+            <div class="form-row">
+                <div class="form-group"><label>予約締切日<input type="date" name="deadline" value="${spEscape(it && it.deadline || '')}"></label></div>
+                <div class="form-group"><label>受渡日<input type="date" name="pickup" value="${spEscape(it && it.pickup || '')}"></label></div>
+            </div>
+            <div class="form-group"><span class="rsv-legend">重要度</span>
+                <div class="rsv-radios">
+                    <label><input type="radio" name="priority" value="normal"${it && it.priority === 'high' ? '' : ' checked'}> 通常</label>
+                    <label><input type="radio" name="priority" value="high"${it && it.priority === 'high' ? ' checked' : ''}> 重要</label>
+                </div>
+            </div>
+            <div class="form-group"><label>メモ（声かけの要点、注意すること など）<textarea name="memo" maxlength="500" rows="3">${spEscape(it ? it.memo || '' : '')}</textarea></label></div>
+            <p class="rsv-error" role="alert"></p>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" data-rsv="close">キャンセル</button>
+                <button type="submit" class="btn btn-primary">保存する</button>
+            </div>
+        </div>
+    </form>`);
+    const form = overlay.querySelector('form');
+    form.addEventListener('submit', e => { e.preventDefault(); rsvSaveItem(form, it); });
+    setTimeout(() => form.elements.title.focus(), 50);
+}
+
+function rsvSaveItem(form, existing) {
+    if (!isReservationEditor()) return;
+    const fd = new FormData(form);
+    const title = String(fd.get('title') || '').trim().slice(0, 60);
+    const deadline = String(fd.get('deadline') || '');
+    const pickup = String(fd.get('pickup') || '');
+    if (!title) return rsvFormError(form, '商品名・件名を入力してください。', 'title');
+    if ((deadline && !RSV_DATE_PATTERN.test(deadline)) || (pickup && !RSV_DATE_PATTERN.test(pickup))) return rsvFormError(form, '日付を正しく入力してください。');
+    if (deadline && pickup && pickup < deadline) return rsvFormError(form, '受渡日が予約締切日より前になっています。', 'pickup');
+    const item = {
+        id: existing ? existing.id : rsvNewId('ri-'),
+        title, deadline, pickup,
+        priority: fd.get('priority') === 'high' ? 'high' : 'normal',
+        memo: String(fd.get('memo') || '').trim().slice(0, 500),
+        createdAt: (existing && existing.createdAt) || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        updatedBy: rsvEditorName()
+    };
+    rsvSubmit(form, () => database.ref('reservationItems/' + item.id).set(item).then(() => {
+        rsvItems = rsvItems.filter(x => x.id !== item.id).concat(item);
+    }), existing ? '保存しました' : '追加しました');
+}
+
+function rsvDeleteItem(id) {
+    const it = rsvItems.find(x => x.id === id);
+    if (!it || !isReservationEditor()) return;
+    if (!confirm(`「${it.title}」を削除しますか？\n元に戻せません。`)) return;
+    database.ref('reservationItems/' + id).remove().then(() => {
+        rsvItems = rsvItems.filter(x => x.id !== id);
+        rsvRenderPanel();
+        showToast('削除しました');
+    }).catch(err => {
+        console.error('予約商品の削除に失敗:', err);
+        showToast('削除できませんでした', 'error');
+    });
+}
+
+// ---- お客様のご予約 ----
+function rsvOpenOrderForm(id) {
+    if (!isReservationEditor()) return;
+    const o = id ? rsvOrders.find(x => x.id === id) : null;
+    if (id && !o) return;
+    const names = [...new Set(rsvItems.map(it => it.title))];
+    const thumb = o && o.hasPhoto ? spSafeImage(o.thumb) : '';
+    const overlay = rsvOpenOverlay(`<form class="modal rsv-modal rsv-form" novalidate>
+        <div class="modal-header"><h2 class="modal-title">${o ? 'お客様のご予約を編集' : 'お客様のご予約を追加'}</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
+        <div class="modal-body">
+            <div class="form-group">
+                <label>予約票の写真<input type="file" name="photo" accept="image/*"></label>
+                <p class="rsv-hint">お名前や連絡先は写真で確認します。文字では入力しません。</p>
+                <div class="rsv-photo-preview"${thumb ? '' : ' hidden'}>
+                    <img alt="選んだ写真"${thumb ? ` src="${thumb}"` : ''}>
+                    <button type="button" class="btn btn-secondary btn-sm" data-rsv="photo-clear">写真を外す</button>
+                </div>
+            </div>
+            <div class="form-group"><label>商品 <span class="rsv-req">*</span><input type="text" name="product" maxlength="60" list="rsvProductList" placeholder="例: クリスマスケーキ" autocomplete="off" value="${spEscape(o ? o.product : '')}"></label>
+                <datalist id="rsvProductList">${names.map(n => `<option value="${spEscape(n)}"></option>`).join('')}</datalist>
+            </div>
+            <div class="form-row">
+                <div class="form-group"><label>受渡日 <span class="rsv-req">*</span><input type="date" name="pickup" value="${spEscape(o ? o.pickup : '')}"></label></div>
+                <div class="form-group"><label>数量<input type="number" name="qty" min="1" max="999" step="1" inputmode="numeric" value="${o ? Number(o.qty) || 1 : 1}"></label></div>
+            </div>
+            <div class="form-group"><label>メモ（受取の時間帯、支払い済み など）<textarea name="memo" maxlength="300" rows="3">${spEscape(o ? o.memo || '' : '')}</textarea></label></div>
+            <p class="rsv-error" role="alert"></p>
+            <div class="modal-actions">
+                <button type="button" class="btn btn-secondary" data-rsv="close">キャンセル</button>
+                <button type="submit" class="btn btn-primary">保存する</button>
+            </div>
+        </div>
+    </form>`);
+    const form = overlay.querySelector('form');
+    // 写真の扱い: keep（今のまま）/ new（選び直した）/ none（外した・最初から無い）
+    form.rsvPhoto = { mode: thumb ? 'keep' : 'none', image: '', thumb: '' };
+    form.elements.photo.addEventListener('change', () => rsvPickFormPhoto(form));
+    form.addEventListener('submit', e => { e.preventDefault(); rsvSaveOrder(form, o); });
+    setTimeout(() => form.elements.product.focus(), 50);
+}
+
+function rsvPickFormPhoto(form) {
+    const input = form.elements.photo;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    form.querySelector('.rsv-error').textContent = '';
+    form.dataset.reading = '1';
+    Promise.all([
+        compressImage(file, RSV_PHOTO_MAX_EDGE, 0.8),
+        compressImage(file, RSV_THUMB_EDGE, 0.6)
+    ]).then(([image, thumb]) => {
+        form.rsvPhoto = { mode: 'new', image, thumb };
+        const preview = form.querySelector('.rsv-photo-preview');
+        preview.querySelector('img').src = thumb;
+        preview.hidden = false;
+    }).catch(() => {
+        input.value = '';
+        rsvFormError(form, 'この写真は読み込めませんでした。別の写真で試してください。');
+    }).then(() => { delete form.dataset.reading; });
+}
+
+function rsvClearFormPhoto(overlay) {
+    const form = overlay.querySelector('form');
+    if (!form || !form.rsvPhoto) return;
+    form.rsvPhoto = { mode: 'none', image: '', thumb: '' };
+    form.elements.photo.value = '';
+    const preview = form.querySelector('.rsv-photo-preview');
+    preview.hidden = true;
+    preview.querySelector('img').removeAttribute('src');
+}
+
+function rsvSaveOrder(form, existing) {
+    if (!isReservationEditor()) return;
+    if (form.dataset.reading) return rsvFormError(form, '写真を読み込んでいます。少し待ってから保存してください。');
+    const fd = new FormData(form);
+    const product = String(fd.get('product') || '').trim().slice(0, 60);
+    const pickup = String(fd.get('pickup') || '');
+    const qty = Number(fd.get('qty'));
+    if (!product) return rsvFormError(form, '商品を入力してください。', 'product');
+    if (!RSV_DATE_PATTERN.test(pickup) || !spParseDate(pickup)) return rsvFormError(form, '受渡日を入力してください。', 'pickup');
+    if (!Number.isInteger(qty) || qty < 1 || qty > 999) return rsvFormError(form, '数量は1〜999で入力してください。', 'qty');
+    const photo = form.rsvPhoto;
+    const id = existing ? existing.id : rsvNewId('ro-');
+    const order = {
+        id, product, pickup, qty,
+        memo: String(fd.get('memo') || '').trim().slice(0, 300),
+        done: !!(existing && existing.done),
+        hasPhoto: photo.mode !== 'none',
+        createdAt: (existing && existing.createdAt) || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        updatedBy: rsvEditorName()
+    };
+    if (photo.mode === 'new') order.thumb = photo.thumb;
+    else if (photo.mode === 'keep') order.thumb = existing.thumb;
+    const photoRef = database.ref('reservationPhotos/' + id);
+    rsvSubmit(form, async () => {
+        // 写真の本体 → 一覧の順に書く（一覧に出るのに開けない状態を作らない）
+        if (photo.mode === 'new') await photoRef.set(photo.image);
+        try {
+            await database.ref('reservationOrders/' + id).set(order);
+        } catch (err) {
+            // 新規で一覧が書けなかった時は、宙に浮いた写真を残さない
+            if (!existing && photo.mode === 'new') photoRef.remove().catch(() => {});
+            throw err;
+        }
+        // 写真を外した時は本体も消す（氏名・電話番号の写った写真を残さない）
+        if (photo.mode === 'none' && existing && existing.hasPhoto) await photoRef.remove();
+        rsvOrders = rsvOrders.filter(x => x.id !== id).concat(order);
+    }, existing ? '保存しました' : '追加しました');
+}
+
+function rsvToggleDone(id) {
+    const o = rsvOrders.find(x => x.id === id);
+    if (!o || !isReservationEditor()) return;
+    const done = !o.done;
+    database.ref('reservationOrders/' + id).update({ done, updatedAt: new Date().toISOString() }).then(() => {
+        o.done = done;
+        rsvRenderPanel();
+        showToast(done ? '受渡済みにしました' : '受渡前に戻しました');
+    }).catch(err => {
+        console.error('受渡済みの保存に失敗:', err);
+        showToast('保存できませんでした', 'error');
+    });
+}
+
+function rsvOrderLabel(o) {
+    return `${o.product} × ${Number(o.qty) || 1}（受渡 ${spDateLabel(o.pickup)}）`;
+}
+
+function rsvDeleteOrder(id) {
+    const o = rsvOrders.find(x => x.id === id);
+    if (!o || !isReservationEditor()) return;
+    if (!confirm(`「${rsvOrderLabel(o)}」を削除しますか？\n写真も消え、元に戻せません。`)) return;
+    // 写真の本体 → 一覧の順に消す（写真だけが残って誰にも消せなくなる状態を作らない）
+    database.ref('reservationPhotos/' + id).remove()
+        .then(() => database.ref('reservationOrders/' + id).remove())
+        .then(() => {
+            rsvOrders = rsvOrders.filter(x => x.id !== id);
+            rsvRenderPanel();
+            showToast('削除しました');
+        }).catch(err => {
+            console.error('ご予約の削除に失敗:', err);
+            showToast('削除できませんでした', 'error');
+        });
+}
+
+// 予約票の写真を大きく見る。本体は開いた1枚だけ読む
+function rsvOpenPhoto(id) {
+    const o = rsvOrders.find(x => x.id === id);
+    if (!o || !o.hasPhoto || !isReservationViewer()) return;
+    const overlay = rsvOpenOverlay(`<div class="modal modal-lg rsv-modal rsv-photo-modal" role="dialog" aria-modal="true" aria-label="予約票の写真">
+        <div class="modal-header"><h2 class="modal-title">${spEscape(rsvOrderLabel(o))}</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
+        <div class="modal-body">
+            <div class="rsv-photo-full"><div class="rsv-empty">読み込み中…</div></div>
+            <div class="modal-actions">
+                ${isReservationEditor() ? `<button type="button" class="btn btn-danger rsv-push-left" data-rsv="photo-del" data-id="${o.id}">この写真を削除</button>` : ''}
+                <button type="button" class="btn btn-secondary" data-rsv="close">閉じる</button>
+            </div>
+        </div>
+    </div>`);
+    const box = overlay.querySelector('.rsv-photo-full');
+    database.ref('reservationPhotos/' + id).once('value').then(snap => {
+        if (!overlay.isConnected) return;
+        const src = spSafeImage(snap.val());
+        if (!src) { box.innerHTML = '<div class="rsv-empty">写真が見つかりませんでした。</div>'; return; }
+        const img = document.createElement('img');
+        img.src = src;
+        img.alt = '予約票の写真';
+        box.innerHTML = '';
+        box.appendChild(img);
+    }).catch(err => {
+        console.error('予約票の写真の取得に失敗:', err);
+        if (overlay.isConnected) box.innerHTML = '<div class="rsv-empty">写真を読み込めませんでした。</div>';
+    });
+}
+
+// 写真だけを消す（ご予約の記録は残す）
+function rsvDeletePhoto(id, overlay) {
+    const o = rsvOrders.find(x => x.id === id);
+    if (!o || !isReservationEditor()) return;
+    if (!confirm(`「${rsvOrderLabel(o)}」の写真を削除しますか？\nご予約の記録は残ります。写真は元に戻せません。`)) return;
+    database.ref('reservationPhotos/' + id).remove()
+        .then(() => database.ref('reservationOrders/' + id).update({ hasPhoto: false, thumb: null, updatedAt: new Date().toISOString() }))
+        .then(() => {
+            o.hasPhoto = false;
+            delete o.thumb;
+            rsvCloseOverlay(overlay);
+            // ログイン時の表示や一覧に出ている小さな画像も「写真なし」に差し替える
+            document.querySelectorAll('.rsv-thumb[data-id="' + id + '"]').forEach(el => {
+                const empty = document.createElement('div');
+                empty.className = 'rsv-thumb';
+                empty.innerHTML = '写真<br>なし';
+                el.replaceWith(empty);
+            });
+            showToast('写真を削除しました');
+        }).catch(err => {
+            console.error('写真の削除に失敗:', err);
+            showToast('削除できませんでした', 'error');
+        });
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+    const btn = document.getElementById('reservationBtn');
+    if (btn) btn.addEventListener('click', openReservationPanel);
+});
