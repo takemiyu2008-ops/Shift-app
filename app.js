@@ -2964,6 +2964,33 @@ function findPrevDayMoveOverride(shift) {
     if (!shift || !shift.movedFromOverrideId) return null;
     return state.shiftOverrides.find(o => o.id === shift.movedFromOverrideId && o.movedShiftId === shift.id) || null;
 }
+// 同じ人の勤務が重なるか調べ、重なる相手を「12/1 9:00-17:00」の形で返す（無ければ空配列）。
+// isSelf には、比べる対象から外すもの（編集中のシフト自身）を判定する関数を渡す
+function findShiftOverlaps(name, dateStr, startHour, endHour, overnight, isSelf) {
+    const index = buildShiftIndex();
+    const found = [];
+    const check = (d, from, to) => {
+        collectDayShifts(d, index).forEach(o => {
+            if (o.name !== name || o.isDayOff) return;
+            if (isSelf && isSelf(o)) return;
+            const oEnd = (o.overnight && !o.isOvernightContinuation) ? 24 : o.endHour;
+            if (o.startHour < to && from < oEnd) {
+                const p = d.split('-');
+                const label = `${parseInt(p[1], 10)}/${parseInt(p[2], 10)} ` + (o.isOvernightContinuation
+                    ? `〜${formatTime(o.endHour)}（前日からの夜勤）`
+                    : `${formatTime(o.startHour)}-${o.overnight ? '翌' : ''}${formatTime(o.endHour)}`);
+                if (!found.includes(label)) found.push(label);
+            }
+        });
+    };
+    check(dateStr, startHour, overnight ? 24 : endHour);
+    if (overnight) {
+        const next = spParseDate(dateStr);
+        next.setDate(next.getDate() + 1);
+        check(formatDate(next), 0, endHour);
+    }
+    return found;
+}
 // シフトID（通常シフトのID、または固定シフトの仮想ID `fx-{固定ID}-{日付}`）から、その日のシフト内容を引く。
 // 固定シフトはその日の単日上書きがあれば上書き後の時間を返す。見つからなければ null
 function resolveShiftRef(shiftId) {
@@ -4063,12 +4090,24 @@ function approveRequest(type, id) {
                 alert('対象のシフトが見つからないため承認できません。\nシフトが削除されている場合は、申請を却下してください。');
                 return;
             }
+            // 夜勤フラグを持たない旧形式の申請は、元のシフトの値を引き継ぐ
+            const newOvernight = r.newOvernight !== undefined ? !!r.newOvernight : ref.overnight;
+            // 変更後の時間が同じ人の別の勤務と重なる時は確かめる（変更されるシフト自身は比べない）
+            const refNext = spParseDate(ref.date);
+            refNext.setDate(refNext.getDate() + 1);
+            const selfIds = ref.isFixed
+                ? [`fx-${ref.fixed.id}-${ref.date}`, `fxo-${ref.fixed.id}-${formatDate(refNext)}`]
+                : [ref.shift.id, `on-${ref.shift.id}`];
+            if (ref.isFixed && isPrevDayMoveActive(ref.override)) selfIds.push(ref.override.movedShiftId, `on-${ref.override.movedShiftId}`);
+            const overlaps = findShiftOverlaps(ref.name, r.newDate, r.newStartHour, r.newEndHour, newOvernight, o => selfIds.includes(String(o.id)));
+            if (overlaps.length && !confirm(`${ref.name}さんの次の勤務と時間が重なります。\n\n${overlaps.join('\n')}\n\nこのまま承認しますか？`)) return;
             r.status = 'approved';
             r.approvedAt = processedAt;
             r.processedBy = processedBy;
-            // 夜勤フラグを持たない旧形式の申請は、元のシフトの値を引き継ぐ
-            const newOvernight = r.newOvernight !== undefined ? !!r.newOvernight : ref.overnight;
             if (ref.isFixed) {
+                // 「前日から開始」にしてある日は、前日に置いた通常シフトを消してから反映する
+                // （残すと上書きが隠れたままになり、前日のシフトも二重に残る）
+                if (isPrevDayMoveActive(ref.override)) deleteShift(ref.override.movedShiftId);
                 // 固定シフトは毎週の定義を変えず、その日だけを単日上書きで変更する
                 const applyOverride = (data) => {
                     if (ref.override) updateShiftOverride(ref.override.id, data);
@@ -5346,7 +5385,9 @@ function openEditShiftModal(s) {
         const originalId = parts[1];
         const original = state.fixedShifts.find(f => f.id === originalId);
         if (original) {
-            actualShift = { ...original, date: s.date };
+            // 夜勤明けの継続バーから開いた時は起点日（前日）を入れる。
+            // 継続バーの日付のまま保存すると、固定シフトの曜日が1日ずれてしまう
+            actualShift = { ...original, date: resolveShiftOriginDate(s) };
             actualId = originalId;
         }
     } else if (s.isOvernightContinuation && s.id.startsWith('on-')) {
@@ -5424,28 +5465,54 @@ function updateChangeShiftOptions(applicantName) {
         return;
     }
 
-    // 通常シフトを追加（申請者のみ・有給処理用の隠しシフトは除外）
-    state.shifts.filter(s => s.name === applicantName && !s.hidden && !s.isLeaveOverride).forEach(s => {
-        const o = document.createElement('option');
-        o.value = s.id;
-        o.textContent = `${s.date} ${formatTime(s.startHour)}-${formatTime(s.endHour)}`;
-        sel.appendChild(o);
+    // 対象の日: 今日から4週間ぶん＋いま表示している週
+    const dates = new Set();
+    const addRange = (from, days) => {
+        for (let i = 0; i < days; i++) {
+            const d = new Date(from);
+            d.setDate(d.getDate() + i);
+            dates.add(formatDate(d));
+        }
+    };
+    const todayStr = formatDate(new Date());
+    addRange(new Date(), 28);
+    addRange(state.currentWeekStart, 7);
+    const weekStartStr = formatDate(state.currentWeekStart);
+    const weekEnd = new Date(state.currentWeekStart);
+    weekEnd.setDate(weekEnd.getDate() + 6);
+    const weekEndStr = formatDate(weekEnd);
+
+    const pendingIds = new Set(state.changeRequests.filter(r => r.status === 'pending').map(r => r.originalShiftId));
+    const options = [];
+    const push = (value, date, startHour, endHour, overnight, isFixed) => {
+        options.push({
+            value, date, startHour,
+            label: `${date} ${formatTime(startHour)}-${overnight ? '翌' : ''}${formatTime(endHour)}${isFixed ? ' [固定]' : ''}${pendingIds.has(value) ? '（申請中）' : ''}`
+        });
+    };
+
+    // 通常シフト（申請者のみ・有給処理用の隠しシフトは除外）。今日以降と、表示中の週のもの
+    state.shifts.filter(s => s.name === applicantName && !s.hidden && !s.isLeaveOverride &&
+        (s.date >= todayStr || (s.date >= weekStartStr && s.date <= weekEndStr))
+    ).forEach(s => push(s.id, s.date, s.startHour, s.endHour, !!s.overnight, false));
+
+    // 固定シフト（申請者のみ）。シフト表に実際に出るものだけを、その日の変更後の時刻で並べる
+    // （有効期間の外・臨時シフト日・休日にした日・「前日から開始」に移した日は出さない）
+    const index = buildShiftIndex();
+    dates.forEach(dateStr => {
+        collectDayShifts(dateStr, index).forEach(s => {
+            if (!s.isFixed || s.isOvernightContinuation || s.isDayOff || s.name !== applicantName) return;
+            push(s.id, dateStr, s.startHour, s.endHour, !!s.overnight, true);
+        });
     });
 
-    // 現在の週の固定シフトも追加（申請者のみ）
-    for (let i = 0; i < 7; i++) {
-        const d = new Date(state.currentWeekStart);
-        d.setDate(d.getDate() + i);
-        const dateStr = formatDate(d);
-        const dayOfWeek = d.getDay();
-        state.fixedShifts.filter(f => f.dayOfWeek === dayOfWeek && f.name === applicantName).forEach(f => {
-            const virtualId = `fx-${f.id}-${dateStr}`;
-            const o = document.createElement('option');
-            o.value = virtualId;
-            o.textContent = `${dateStr} ${formatTime(f.startHour)}-${formatTime(f.endHour)} [固定]`;
-            sel.appendChild(o);
-        });
-    }
+    options.sort((a, b) => a.date.localeCompare(b.date) || a.startHour - b.startHour);
+    options.forEach(opt => {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        sel.appendChild(o);
+    });
 }
 
 function openSwapModal() {
@@ -5536,6 +5603,9 @@ function initEventListeners() {
         document.getElementById('shiftDate').value = formatDate(new Date());
         updateShiftDateDay();
         document.getElementById('shiftName').value = '';
+        // 前回の入力や編集中だった時刻が残らないよう、開くたびに初期値へ戻す
+        document.getElementById('shiftStart').value = 9;
+        document.getElementById('shiftEnd').value = 17;
         document.getElementById('overnightShift').checked = false;
         document.getElementById('fixedShift').checked = false;
         document.getElementById('fixedShiftPeriod').style.display = 'none';
@@ -5772,6 +5842,14 @@ function initEventListeners() {
         if (!d.overnight && d.startHour >= d.endHour) { alert('終了時刻は開始時刻より後に'); return; }
         if (d.overnight && d.startHour <= d.endHour) { alert('夜勤は終了時刻を翌日の時刻に'); return; }
 
+        // 同じ人の勤務と重なる時は確かめる（わざと重ねる場合もあるので止めはしない）
+        const overlaps = findShiftOverlaps(d.name, d.date, d.startHour, d.endHour, d.overnight, o => {
+            if (!id) return false;
+            const oid = String(o.id);
+            return oid === id || oid === `on-${id}` || oid.startsWith(`fx-${id}-`) || oid.startsWith(`fxo-${id}-`);
+        });
+        if (overlaps.length && !confirm(`${d.name}さんの次の勤務と時間が重なっています。\n\n${overlaps.join('\n')}\n\nこのまま登録しますか？`)) return;
+
         // 固定シフトの場合、有効期間を追加
         if (isFixedChecked) {
             const fixedStartDate = document.getElementById('fixedStartDate').value;
@@ -5822,6 +5900,11 @@ function initEventListeners() {
         const d = { applicant, originalShiftId: document.getElementById('changeShiftSelect').value, newDate: document.getElementById('changeDate').value, newStartHour: +document.getElementById('changeStart').value, newEndHour: +document.getElementById('changeEnd').value, newOvernight: document.getElementById('changeOvernight').checked, reason: document.getElementById('changeReason').value.trim() };
         if (!d.newOvernight && d.newStartHour >= d.newEndHour) { alert('終了時刻は開始時刻より後に（夜勤の場合は「夜勤」にチェック）'); return; }
         if (d.newOvernight && d.newStartHour <= d.newEndHour) { alert('夜勤は終了時刻を翌日の時刻に'); return; }
+        // 同じシフトへの申請が承認待ちのうちは、重ねて出せないようにする
+        if (state.changeRequests.some(r => r.status === 'pending' && r.originalShiftId === d.originalShiftId)) {
+            alert('このシフトには、すでに承認待ちの変更申請があります。\n結果が出てから、もう一度申請してください。');
+            return;
+        }
         addChangeRequest(d);
         closeModal(document.getElementById('changeModalOverlay'));
         document.getElementById('changeForm').reset();
