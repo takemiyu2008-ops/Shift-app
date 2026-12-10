@@ -14669,22 +14669,28 @@ function saveLaborWages() {
 //   お客様の予約票（氏名・電話番号が写る）の写真を扱うので、対象外の人の端末にはデータを一切読み込まない
 //   （dataRefKeys には入れない。対象者と確かめてから once で読む）
 // - reservationItems  : 予約商品・お知らせ（商品名、予約締切日、受渡日、重要度、メモ）
-// - reservationOrders : お客様のご予約（商品、受渡日、数量、メモ、受渡済み、一覧用の小さな画像）
-// - reservationPhotos : 予約票の写真の本体。開いた1枚だけ読む
+// - reservationOrders : お客様のご予約（商品、受渡日、数量、メモ、受渡済み、photos{pid:{thumb,order}}＝一覧用の小さな画像）
+// - reservationPhotos : 予約票の写真の本体（{ご予約id}/{pid}）。1件に複数枚。開いたご予約の分だけ読む
 // - 氏名や連絡先は文字では持たない。写真で確認する
 // - 保存は1件ずつの個別書き込み。saveToFirebase（全件上書き）は使わない
-// - 対象の3名には、ログインのたびに「直近の受渡」と期限内の予約商品をポップアップで出す
+// - 対象の3名には、ログインのたびに受渡前のご予約と期限内の予約商品をポップアップで出す
+// - 一覧画面はカレンダーから始まる。受渡日と予約締切日がひと目で分かるようにするため
 // ========================================
 const RSV_ITEM_ID_PATTERN = /^ri-[a-z0-9]+$/;
 const RSV_ORDER_ID_PATTERN = /^ro-[a-z0-9]+$/;
 const RSV_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const RSV_SOON_DAYS = 3;          // ログイン時に出す「直近の受渡」の範囲（日）
+const RSV_SOON_DAYS = 3;          // 受渡が近いとして色を付ける範囲（日）
+const RSV_LOGIN_MAX_ORDERS = 20;  // ログイン時に並べるご予約の上限（超えた分は件数だけ伝える）
 const RSV_PHOTO_MAX_EDGE = 1600;  // 予約票の文字が拡大して読める大きさ
 const RSV_THUMB_EDGE = 160;       // 一覧用の小さな画像
+const RSV_MAX_PHOTOS = 6;         // ご予約1件に入れられる写真の枚数
+const RSV_PID_PATTERN = /^p[a-z0-9]+$/;
 
 let rsvItems = [];
 let rsvOrders = [];
-let rsvSub = 'orders';            // 一覧画面の切替: orders / items
+let rsvSub = 'calendar';          // 一覧画面の切替: calendar / orders / items
+let rsvCalMonth = null;           // カレンダーで開いている月（その月の1日）。null なら今月
+let rsvCalDay = '';               // カレンダーで選んでいる日（YYYY-MM-DD）。空なら今日
 let rsvShowDone = false;
 let rsvPanel = null;              // 開いている一覧画面（無ければ null）
 
@@ -14709,7 +14715,9 @@ function resetReservations() {
     document.querySelectorAll('.rsv-overlay').forEach(el => el.remove());
     rsvItems = [];
     rsvOrders = [];
-    rsvSub = 'orders';
+    rsvSub = 'calendar';
+    rsvCalMonth = null;
+    rsvCalDay = '';
     rsvShowDone = false;
     rsvPanel = null;
 }
@@ -14774,9 +14782,13 @@ function rsvSortedOrders(list) {
     });
 }
 
-// ログイン時に出すご予約: 受渡前で、受渡日が RSV_SOON_DAYS 日以内（過ぎたのに未受渡のものも含む）
-function rsvSoonOrders() {
-    return rsvSortedOrders(rsvOrders.filter(o => !o.done && rsvDaysLeft(o.pickup) <= RSV_SOON_DAYS));
+// ログイン時に出すご予約: 受渡前のものすべて（受渡日を過ぎたのに未受渡のものも含む）。受渡日の早い順
+function rsvOpenOrders() {
+    return rsvSortedOrders(rsvOrders.filter(o => !o.done));
+}
+
+function rsvIso(d) {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function rsvDeadlineHtml(str) {
@@ -14815,12 +14827,24 @@ function rsvItemCardHtml(it, manage) {
     </div>`;
 }
 
+// ご予約の写真を並び順どおりの配列にする（壊れた項目は除く）
+function rsvPhotoList(o) {
+    return Object.entries((o && o.photos) || {})
+        .filter(([pid, p]) => RSV_PID_PATTERN.test(pid) && p && spSafeImage(p.thumb))
+        .sort((a, b) => (Number(a[1].order) || 0) - (Number(b[1].order) || 0))
+        .map(([pid, p]) => ({ pid, thumb: p.thumb }));
+}
+
+// 一覧の小さな画像。1枚目を出し、複数あれば枚数を添える。押すと大きく見られる
+function rsvThumbHtml(o) {
+    const photos = rsvPhotoList(o);
+    if (photos.length === 0) return `<div class="rsv-thumb" data-id="${o.id}">写真<br>なし</div>`;
+    return `<button type="button" class="rsv-thumb" data-rsv="photo" data-id="${o.id}" aria-label="予約票の写真を大きく見る（${photos.length}枚）"><img src="${photos[0].thumb}" alt="">${photos.length > 1 ? `<span class="rsv-thumb-count">${photos.length}枚</span>` : ''}</button>`;
+}
+
 function rsvOrderCardHtml(o, manage) {
     const overdue = !o.done && rsvDaysLeft(o.pickup) < 0;
-    const thumb = spSafeImage(o.thumb);
-    const photo = o.hasPhoto && thumb
-        ? `<button type="button" class="rsv-thumb" data-rsv="photo" data-id="${o.id}" aria-label="予約票の写真を大きく見る"><img src="${thumb}" alt=""></button>`
-        : '<div class="rsv-thumb">写真<br>なし</div>';
+    const photo = rsvThumbHtml(o);
     const actions = manage && isReservationEditor()
         ? `<div class="rsv-actions">
                <button type="button" class="btn ${o.done ? 'btn-secondary' : 'btn-success'} btn-sm" data-rsv="order-done" data-id="${o.id}">${o.done ? '受渡前に戻す' : '受渡済みにする'}</button>
@@ -14864,7 +14888,10 @@ function rsvHandleClick(e) {
     const act = el.dataset.rsv;
     if (act === 'close') return rsvCloseOverlay(overlay);
     if (act === 'photo') return rsvOpenPhoto(id);
-    if (act === 'sub') { rsvSub = el.dataset.sub === 'items' ? 'items' : 'orders'; return rsvRenderPanel(); }
+    if (act === 'sub') { rsvSub = ['calendar', 'orders', 'items'].includes(el.dataset.sub) ? el.dataset.sub : 'calendar'; return rsvRenderPanel(); }
+    if (act === 'cal-day') { if (RSV_DATE_PATTERN.test(id)) rsvCalDay = id; return rsvRenderPanel(); }
+    if (act === 'cal-nav') return rsvCalNav(Number(id) || 0);
+    if (act === 'open-panel') { rsvCloseOverlay(overlay); return openReservationPanel(); }
     if (!isReservationEditor()) return;
     if (act === 'item-add') return rsvOpenItemForm(null);
     if (act === 'item-edit') return rsvOpenItemForm(id);
@@ -14873,26 +14900,35 @@ function rsvHandleClick(e) {
     if (act === 'order-edit') return rsvOpenOrderForm(id);
     if (act === 'order-del') return rsvDeleteOrder(id);
     if (act === 'order-done') return rsvToggleDone(id);
-    if (act === 'photo-del') return rsvDeletePhoto(id, overlay);
-    if (act === 'photo-clear') return rsvClearFormPhoto(overlay);
+    if (act === 'photo-del') return rsvDeletePhoto(id, el.dataset.pid || '', overlay);
+    if (act === 'photo-clear') return rsvClearFormPhoto(overlay, id);
 }
 
-// ログイン直後: 対象の3名にだけ、直近の受渡と期限内の予約商品を出す。0件なら何もしない
+// ログイン直後: 対象の3名にだけ、受渡前のご予約と期限内の予約商品を出す。0件なら何もしない
 function showLoginReservationInfo() {
     if (!isReservationViewer()) return;
     rsvLoad().then(ok => {
         if (!ok) return;
-        const soon = rsvSoonOrders();
+        const open = rsvOpenOrders();
         const items = rsvSortedItems(rsvActiveItems(rsvItems));
-        if (soon.length === 0 && items.length === 0) return;
+        if (open.length === 0 && items.length === 0) return;
         const sections = [];
-        if (soon.length) sections.push(`<div class="rsv-section-head">お客様のご予約 ／ 直近の受渡（${RSV_SOON_DAYS}日以内）</div><div class="rsv-list">${soon.map(o => rsvOrderCardHtml(o, false)).join('')}</div>`);
+        if (open.length) {
+            const shown = open.slice(0, RSV_LOGIN_MAX_ORDERS);
+            const rest = open.length - shown.length;
+            sections.push(`<div class="rsv-section-head">お客様のご予約 ／ 受渡前 ${open.length}件（受渡日の早い順）</div>
+                <div class="rsv-list">${shown.map(o => rsvOrderCardHtml(o, false)).join('')}</div>
+                ${rest > 0 ? `<p class="rsv-sub-note rsv-more">ほか${rest}件は「カレンダーで見る」から確認できます。</p>` : ''}`);
+        }
         if (items.length) sections.push(`<div class="rsv-section-head">予約商品・お知らせ</div><div class="rsv-list">${items.map(it => rsvItemCardHtml(it, false)).join('')}</div>`);
         rsvOpenOverlay(`<div class="modal rsv-modal" role="dialog" aria-modal="true" aria-label="予約関連のお知らせ">
             <div class="modal-header"><h2 class="modal-title">📌 予約関連のお知らせ</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
             <div class="modal-body">
                 ${sections.join('')}
-                <div class="modal-actions"><button type="button" class="btn btn-primary" data-rsv="close">確認しました</button></div>
+                <div class="modal-actions">
+                    <button type="button" class="btn btn-secondary rsv-push-left" data-rsv="open-panel">📅 カレンダーで見る</button>
+                    <button type="button" class="btn btn-primary" data-rsv="close">確認しました</button>
+                </div>
             </div>
         </div>`);
     }).catch(err => console.error('予約情報の取得に失敗:', err));
@@ -14924,11 +14960,14 @@ function rsvRenderPanel() {
     const canEdit = isReservationEditor();
     const openCount = rsvOrders.filter(o => !o.done).length;
     let html = `<div class="rsv-tabs" role="tablist">
+        <button type="button" role="tab" data-rsv="sub" data-sub="calendar" aria-selected="${rsvSub === 'calendar'}">📅 カレンダー</button>
         <button type="button" role="tab" data-rsv="sub" data-sub="orders" aria-selected="${rsvSub === 'orders'}">お客様のご予約<span class="rsv-count">${openCount}</span></button>
         <button type="button" role="tab" data-rsv="sub" data-sub="items" aria-selected="${rsvSub === 'items'}">予約商品・お知らせ<span class="rsv-count">${rsvItems.length}</span></button>
     </div>`;
     if (!canEdit) html += '<p class="rsv-sub-note">閲覧のみです。追加・修正は篠原か橋本に依頼してください。</p>';
-    if (rsvSub === 'orders') {
+    if (rsvSub === 'calendar') {
+        html += rsvCalendarHtml();
+    } else if (rsvSub === 'orders') {
         const list = rsvSortedOrders(rsvOrders.filter(o => rsvShowDone || !o.done));
         html += `<div class="rsv-list-head">
             <label class="rsv-check"><input type="checkbox" data-rsv-toggle="done"${rsvShowDone ? ' checked' : ''}> 受渡済みも表示する</label>
@@ -14947,6 +14986,94 @@ function rsvRenderPanel() {
     body.innerHTML = html;
 }
 
+// ---- カレンダー ----
+// 月の表に、その日が受渡日のご予約の件数と、予約商品の締切・受渡の印を出す。日を押すと下にその日の中身が並ぶ
+function rsvCalNav(step) {
+    const today = new Date();
+    if (step === 0) {
+        rsvCalMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+        rsvCalDay = rsvIso(today);
+    } else {
+        const base = rsvCalMonth || new Date(today.getFullYear(), today.getMonth(), 1);
+        rsvCalMonth = new Date(base.getFullYear(), base.getMonth() + (step > 0 ? 1 : -1), 1);
+    }
+    rsvRenderPanel();
+}
+
+function rsvCalendarHtml() {
+    const canEdit = isReservationEditor();
+    const todayIso = rsvIso(new Date());
+    if (!rsvCalMonth) { const t = new Date(); rsvCalMonth = new Date(t.getFullYear(), t.getMonth(), 1); }
+    if (!rsvCalDay) rsvCalDay = todayIso;
+    const year = rsvCalMonth.getFullYear();
+    const month = rsvCalMonth.getMonth();
+    // 日付ごとにまとめる
+    const byDay = {};
+    const day = iso => (byDay[iso] = byDay[iso] || { open: [], done: [], deadlines: [], pickups: [] });
+    rsvOrders.forEach(o => day(o.pickup)[o.done ? 'done' : 'open'].push(o));
+    rsvItems.forEach(it => {
+        if (spParseDate(it.deadline)) day(it.deadline).deadlines.push(it);
+        if (spParseDate(it.pickup)) day(it.pickup).pickups.push(it);
+    });
+
+    const cells = [];
+    const lead = new Date(year, month, 1).getDay();
+    for (let i = 0; i < lead; i++) cells.push('<div class="rsv-cal-cell is-blank"></div>');
+    const last = new Date(year, month + 1, 0).getDate();
+    for (let d = 1; d <= last; d++) {
+        const date = new Date(year, month, d);
+        const iso = rsvIso(date);
+        const info = byDay[iso];
+        const classes = ['rsv-cal-cell'];
+        if (date.getDay() === 0 || getJapaneseHoliday(date)) classes.push('is-sun');
+        else if (date.getDay() === 6) classes.push('is-sat');
+        if (iso === todayIso) classes.push('is-today');
+        if (iso === rsvCalDay) classes.push('is-selected');
+        const marks = [];
+        const said = [];
+        if (info) {
+            if (info.open.length) { marks.push(`<span class="rsv-cal-mark rsv-cal-open${iso < todayIso ? ' is-overdue' : ''}">受渡${info.open.length}</span>`); said.push(`受渡前のご予約${info.open.length}件`); }
+            else if (info.done.length) { marks.push(`<span class="rsv-cal-mark rsv-cal-done">済${info.done.length}</span>`); said.push(`受渡済み${info.done.length}件`); }
+            if (info.deadlines.length) { marks.push('<span class="rsv-cal-mark rsv-cal-deadline">締切</span>'); said.push(`予約締切${info.deadlines.length}件`); }
+            if (info.pickups.length) { marks.push('<span class="rsv-cal-mark rsv-cal-pickup">受渡日</span>'); said.push(`商品の受渡日${info.pickups.length}件`); }
+        }
+        cells.push(`<button type="button" class="${classes.join(' ')}" data-rsv="cal-day" data-id="${iso}" aria-pressed="${iso === rsvCalDay}" aria-label="${month + 1}月${d}日${said.length ? ' ' + said.join('、') : ''}">
+            <span class="rsv-cal-num">${d}</span>${marks.join('')}
+        </button>`);
+    }
+
+    // 選んだ日の中身
+    const sel = byDay[rsvCalDay] || { open: [], done: [], deadlines: [], pickups: [] };
+    const lines = []
+        .concat(sel.deadlines.map(it => `<div class="rsv-cal-line"><span class="rsv-cal-mark rsv-cal-deadline">締切</span>${spEscape(it.title)} の予約締切日</div>`))
+        .concat(sel.pickups.map(it => `<div class="rsv-cal-line"><span class="rsv-cal-mark rsv-cal-pickup">受渡日</span>${spEscape(it.title)} の受渡日</div>`));
+    const dayOrders = sel.open.concat(sel.done);
+    const detail = (lines.length || dayOrders.length)
+        ? `${lines.join('')}${dayOrders.length ? `<div class="rsv-list">${dayOrders.map(o => rsvOrderCardHtml(o, true)).join('')}</div>` : ''}`
+        : '<div class="rsv-empty">この日の予約はありません。</div>';
+
+    return `<div class="rsv-cal">
+        <div class="rsv-cal-head">
+            <button type="button" class="btn btn-secondary btn-sm" data-rsv="cal-nav" data-id="-1" aria-label="前の月">‹</button>
+            <div class="rsv-cal-month">${year}年${month + 1}月</div>
+            <button type="button" class="btn btn-secondary btn-sm" data-rsv="cal-nav" data-id="1" aria-label="次の月">›</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-rsv="cal-nav" data-id="0">今日</button>
+        </div>
+        <div class="rsv-cal-grid rsv-cal-week" aria-hidden="true">${'日月火水木金土'.split('').map((w, i) => `<div class="${i === 0 ? 'is-sun' : i === 6 ? 'is-sat' : ''}">${w}</div>`).join('')}</div>
+        <div class="rsv-cal-grid">${cells.join('')}</div>
+        <div class="rsv-cal-legend">
+            <span><span class="rsv-cal-mark rsv-cal-open">受渡3</span>お客様の受渡（件数）</span>
+            <span><span class="rsv-cal-mark rsv-cal-deadline">締切</span>予約商品の締切日</span>
+            <span><span class="rsv-cal-mark rsv-cal-pickup">受渡日</span>予約商品の受渡日</span>
+        </div>
+    </div>
+    <div class="rsv-list-head rsv-cal-day-head">
+        <strong>${spDateLabel(rsvCalDay)}</strong>
+        ${canEdit ? '<button type="button" class="btn btn-primary" data-rsv="order-add">＋ この日のご予約を追加</button>' : ''}
+    </div>
+    ${detail}`;
+}
+
 // フォームの二重送信を防ぎつつ保存する。失敗時はトーストを出してフォームを開いたままにする
 function rsvSubmit(form, work, doneMessage) {
     if (form.dataset.busy) return;
@@ -14961,6 +15088,12 @@ function rsvSubmit(form, work, doneMessage) {
         console.error('予約情報の保存に失敗:', err);
         delete form.dataset.busy;
         if (button) button.disabled = false;
+        // 原因が分かるよう、フォームの中にも理由を残す（トーストはすぐ消えるため）
+        const denied = err && (err.code === 'PERMISSION_DENIED' || /permission_denied/i.test(String(err.message || '')));
+        const errorBox = form.querySelector('.rsv-error');
+        if (errorBox) errorBox.textContent = denied
+            ? '保存できませんでした（この従業員番号には書き込みの権限がありません）。'
+            : '保存できませんでした。通信状況を確認して、もう一度「保存する」を押してください。';
         showToast('保存できませんでした', 'error');
     });
 }
@@ -15041,28 +15174,26 @@ function rsvDeleteItem(id) {
 }
 
 // ---- お客様のご予約 ----
+// 写真は1件に複数枚入れられる（予約票が何枚かに分かれることがあるため）。
+// 一覧用の小さな画像は reservationOrders/{id}/photos/{pid}、本体は reservationPhotos/{id}/{pid} に持つ
 function rsvOpenOrderForm(id) {
     if (!isReservationEditor()) return;
     const o = id ? rsvOrders.find(x => x.id === id) : null;
     if (id && !o) return;
     const names = [...new Set(rsvItems.map(it => it.title))];
-    const thumb = o && o.hasPhoto ? spSafeImage(o.thumb) : '';
     const overlay = rsvOpenOverlay(`<form class="modal rsv-modal rsv-form" novalidate>
         <div class="modal-header"><h2 class="modal-title">${o ? 'お客様のご予約を編集' : 'お客様のご予約を追加'}</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
         <div class="modal-body">
             <div class="form-group">
-                <label>予約票の写真<input type="file" name="photo" accept="image/*"></label>
+                <label>予約票の写真（${RSV_MAX_PHOTOS}枚まで。まとめて選べます）<input type="file" name="photo" accept="image/*" multiple></label>
                 <p class="rsv-hint">お名前や連絡先は写真で確認します。文字では入力しません。</p>
-                <div class="rsv-photo-preview"${thumb ? '' : ' hidden'}>
-                    <img alt="選んだ写真"${thumb ? ` src="${thumb}"` : ''}>
-                    <button type="button" class="btn btn-secondary btn-sm" data-rsv="photo-clear">写真を外す</button>
-                </div>
+                <div class="rsv-photo-preview"></div>
             </div>
             <div class="form-group"><label>商品 <span class="rsv-req">*</span><input type="text" name="product" maxlength="60" list="rsvProductList" placeholder="例: クリスマスケーキ" autocomplete="off" value="${spEscape(o ? o.product : '')}"></label>
                 <datalist id="rsvProductList">${names.map(n => `<option value="${spEscape(n)}"></option>`).join('')}</datalist>
             </div>
             <div class="form-row">
-                <div class="form-group"><label>受渡日 <span class="rsv-req">*</span><input type="date" name="pickup" value="${spEscape(o ? o.pickup : '')}"></label></div>
+                <div class="form-group"><label>受渡日 <span class="rsv-req">*</span><input type="date" name="pickup" value="${spEscape(o ? o.pickup : (rsvSub === 'calendar' ? rsvCalDay : ''))}"></label></div>
                 <div class="form-group"><label>数量<input type="number" name="qty" min="1" max="999" step="1" inputmode="numeric" value="${o ? Number(o.qty) || 1 : 1}"></label></div>
             </div>
             <div class="form-group"><label>メモ（受取の時間帯、支払い済み など）<textarea name="memo" maxlength="300" rows="3">${spEscape(o ? o.memo || '' : '')}</textarea></label></div>
@@ -15074,41 +15205,54 @@ function rsvOpenOrderForm(id) {
         </div>
     </form>`);
     const form = overlay.querySelector('form');
-    // 写真の扱い: keep（今のまま）/ new（選び直した）/ none（外した・最初から無い）
-    form.rsvPhoto = { mode: thumb ? 'keep' : 'none', image: '', thumb: '' };
-    form.elements.photo.addEventListener('change', () => rsvPickFormPhoto(form));
+    // フォーム上の写真の並び。image を持つものが今回足した写真、持たないものは保存済みの写真
+    form.rsvPhotos = o ? rsvPhotoList(o).map(p => ({ pid: p.pid, thumb: p.thumb })) : [];
+    rsvRenderFormPhotos(form);
+    form.elements.photo.addEventListener('change', () => rsvPickFormPhotos(form));
     form.addEventListener('submit', e => { e.preventDefault(); rsvSaveOrder(form, o); });
     setTimeout(() => form.elements.product.focus(), 50);
 }
 
-function rsvPickFormPhoto(form) {
+function rsvRenderFormPhotos(form) {
+    const box = form.querySelector('.rsv-photo-preview');
+    box.innerHTML = form.rsvPhotos.map(p => `<div class="rsv-photo-chip">
+        <img src="${p.thumb}" alt="選んだ写真">
+        <button type="button" data-rsv="photo-clear" data-id="${p.pid}" aria-label="この写真を外す">×</button>
+    </div>`).join('');
+}
+
+function rsvPickFormPhotos(form) {
     const input = form.elements.photo;
-    const file = input.files && input.files[0];
-    if (!file) return;
-    form.querySelector('.rsv-error').textContent = '';
-    form.dataset.reading = '1';
-    Promise.all([
+    const files = Array.from(input.files || []);
+    input.value = ''; // 同じ写真を選び直せるように、読み取ったら空に戻す
+    if (files.length === 0) return;
+    const room = RSV_MAX_PHOTOS - form.rsvPhotos.length;
+    form.querySelector('.rsv-error').textContent = files.length > room
+        ? `写真は1件に${RSV_MAX_PHOTOS}枚までです。${Math.max(room, 0)}枚だけ足しました。` : '';
+    const picked = files.slice(0, Math.max(room, 0));
+    if (picked.length === 0) return;
+    form.dataset.reading = String((Number(form.dataset.reading) || 0) + 1);
+    let failed = 0;
+    // 1枚ずつ順に縮める（まとめて処理するとスマホでメモリが足りなくなることがある）
+    picked.reduce((chain, file) => chain.then(() => Promise.all([
         compressImage(file, RSV_PHOTO_MAX_EDGE, 0.8),
         compressImage(file, RSV_THUMB_EDGE, 0.6)
     ]).then(([image, thumb]) => {
-        form.rsvPhoto = { mode: 'new', image, thumb };
-        const preview = form.querySelector('.rsv-photo-preview');
-        preview.querySelector('img').src = thumb;
-        preview.hidden = false;
-    }).catch(() => {
-        input.value = '';
-        rsvFormError(form, 'この写真は読み込めませんでした。別の写真で試してください。');
-    }).then(() => { delete form.dataset.reading; });
+        if (!form.isConnected || form.rsvPhotos.length >= RSV_MAX_PHOTOS) return;
+        form.rsvPhotos.push({ pid: rsvNewId('p'), thumb, image });
+        rsvRenderFormPhotos(form);
+    }).catch(() => { failed++; })), Promise.resolve()).then(() => {
+        const left = (Number(form.dataset.reading) || 1) - 1;
+        if (left > 0) form.dataset.reading = String(left); else delete form.dataset.reading;
+        if (failed) rsvFormError(form, `${failed}枚は読み込めませんでした。別の写真で試してください。`);
+    });
 }
 
-function rsvClearFormPhoto(overlay) {
+function rsvClearFormPhoto(overlay, pid) {
     const form = overlay.querySelector('form');
-    if (!form || !form.rsvPhoto) return;
-    form.rsvPhoto = { mode: 'none', image: '', thumb: '' };
-    form.elements.photo.value = '';
-    const preview = form.querySelector('.rsv-photo-preview');
-    preview.hidden = true;
-    preview.querySelector('img').removeAttribute('src');
+    if (!form || !form.rsvPhotos) return;
+    form.rsvPhotos = form.rsvPhotos.filter(p => p.pid !== pid);
+    rsvRenderFormPhotos(form);
 }
 
 function rsvSaveOrder(form, existing) {
@@ -15121,33 +15265,46 @@ function rsvSaveOrder(form, existing) {
     if (!product) return rsvFormError(form, '商品を入力してください。', 'product');
     if (!RSV_DATE_PATTERN.test(pickup) || !spParseDate(pickup)) return rsvFormError(form, '受渡日を入力してください。', 'pickup');
     if (!Number.isInteger(qty) || qty < 1 || qty > 999) return rsvFormError(form, '数量は1〜999で入力してください。', 'qty');
-    const photo = form.rsvPhoto;
     const id = existing ? existing.id : rsvNewId('ro-');
+    const list = form.rsvPhotos.slice(0, RSV_MAX_PHOTOS);
+    const added = list.filter(p => p.image);
+    const removed = existing ? rsvPhotoList(existing).filter(p => !list.some(x => x.pid === p.pid)) : [];
     const order = {
         id, product, pickup, qty,
         memo: String(fd.get('memo') || '').trim().slice(0, 300),
         done: !!(existing && existing.done),
-        hasPhoto: photo.mode !== 'none',
+        hasPhoto: list.length > 0,
         createdAt: (existing && existing.createdAt) || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         updatedBy: rsvEditorName()
     };
-    if (photo.mode === 'new') order.thumb = photo.thumb;
-    else if (photo.mode === 'keep') order.thumb = existing.thumb;
-    const photoRef = database.ref('reservationPhotos/' + id);
+    if (list.length) {
+        order.photos = {};
+        list.forEach((p, i) => { order.photos[p.pid] = { thumb: p.thumb, order: i }; });
+    }
+    const photosRef = database.ref('reservationPhotos/' + id);
     rsvSubmit(form, async () => {
         // 写真の本体 → 一覧の順に書く（一覧に出るのに開けない状態を作らない）
-        if (photo.mode === 'new') await photoRef.set(photo.image);
+        const written = [];
         try {
+            for (const p of added) {
+                await photosRef.child(p.pid).set(p.image);
+                written.push(p.pid);
+            }
             await database.ref('reservationOrders/' + id).set(order);
         } catch (err) {
-            // 新規で一覧が書けなかった時は、宙に浮いた写真を残さない
-            if (!existing && photo.mode === 'new') photoRef.remove().catch(() => {});
+            // 一覧が書けなかった時は、今回足した分の宙に浮いた写真を残さない
+            written.forEach(pid => photosRef.child(pid).remove().catch(() => {}));
             throw err;
         }
-        // 写真を外した時は本体も消す（氏名・電話番号の写った写真を残さない）
-        if (photo.mode === 'none' && existing && existing.hasPhoto) await photoRef.remove();
+        // 外した写真は本体も消す（氏名・電話番号の写った写真を残さない）
+        await Promise.all(removed.map(p => photosRef.child(p.pid).remove()));
+        added.forEach(p => { delete p.image; });
         rsvOrders = rsvOrders.filter(x => x.id !== id).concat(order);
+        // 登録した受渡日がすぐ見えるよう、カレンダーをその日に合わせる
+        const picked = spParseDate(pickup);
+        rsvCalDay = pickup;
+        rsvCalMonth = new Date(picked.getFullYear(), picked.getMonth(), 1);
     }, existing ? '保存しました' : '追加しました');
 }
 
@@ -15172,7 +15329,7 @@ function rsvOrderLabel(o) {
 function rsvDeleteOrder(id) {
     const o = rsvOrders.find(x => x.id === id);
     if (!o || !isReservationEditor()) return;
-    if (!confirm(`「${rsvOrderLabel(o)}」を削除しますか？\n写真も消え、元に戻せません。`)) return;
+    if (!confirm(`「${rsvOrderLabel(o)}」を削除しますか？\n写真もすべて消え、元に戻せません。`)) return;
     // 写真の本体 → 一覧の順に消す（写真だけが残って誰にも消せなくなる状態を作らない）
     database.ref('reservationPhotos/' + id).remove()
         .then(() => database.ref('reservationOrders/' + id).remove())
@@ -15186,54 +15343,59 @@ function rsvDeleteOrder(id) {
         });
 }
 
-// 予約票の写真を大きく見る。本体は開いた1枚だけ読む
+// 予約票の写真を大きく見る。その1件の写真を縦に並べ、本体は開いた時にだけ読む
 function rsvOpenPhoto(id) {
     const o = rsvOrders.find(x => x.id === id);
-    if (!o || !o.hasPhoto || !isReservationViewer()) return;
+    const photos = o ? rsvPhotoList(o) : [];
+    if (photos.length === 0 || !isReservationViewer()) return;
+    const canEdit = isReservationEditor();
     const overlay = rsvOpenOverlay(`<div class="modal modal-lg rsv-modal rsv-photo-modal" role="dialog" aria-modal="true" aria-label="予約票の写真">
         <div class="modal-header"><h2 class="modal-title">${spEscape(rsvOrderLabel(o))}</h2><button type="button" class="modal-close" data-rsv="close" aria-label="閉じる">×</button></div>
         <div class="modal-body">
-            <div class="rsv-photo-full"><div class="rsv-empty">読み込み中…</div></div>
-            <div class="modal-actions">
-                ${isReservationEditor() ? `<button type="button" class="btn btn-danger rsv-push-left" data-rsv="photo-del" data-id="${o.id}">この写真を削除</button>` : ''}
-                <button type="button" class="btn btn-secondary" data-rsv="close">閉じる</button>
-            </div>
+            ${photos.map((p, i) => `<div class="rsv-photo-block" data-pid="${p.pid}">
+                <div class="rsv-photo-bar">
+                    <span>${photos.length > 1 ? `${i + 1} / ${photos.length}枚目` : ''}</span>
+                    ${canEdit ? `<button type="button" class="btn btn-danger btn-sm" data-rsv="photo-del" data-id="${o.id}" data-pid="${p.pid}">この写真を削除</button>` : ''}
+                </div>
+                <div class="rsv-photo-full"><div class="rsv-empty">読み込み中…</div></div>
+            </div>`).join('')}
+            <div class="modal-actions"><button type="button" class="btn btn-secondary" data-rsv="close">閉じる</button></div>
         </div>
     </div>`);
-    const box = overlay.querySelector('.rsv-photo-full');
-    database.ref('reservationPhotos/' + id).once('value').then(snap => {
-        if (!overlay.isConnected) return;
-        const src = spSafeImage(snap.val());
-        if (!src) { box.innerHTML = '<div class="rsv-empty">写真が見つかりませんでした。</div>'; return; }
-        const img = document.createElement('img');
-        img.src = src;
-        img.alt = '予約票の写真';
-        box.innerHTML = '';
-        box.appendChild(img);
-    }).catch(err => {
-        console.error('予約票の写真の取得に失敗:', err);
-        if (overlay.isConnected) box.innerHTML = '<div class="rsv-empty">写真を読み込めませんでした。</div>';
+    photos.forEach(p => {
+        const box = overlay.querySelector(`.rsv-photo-block[data-pid="${p.pid}"] .rsv-photo-full`);
+        database.ref(`reservationPhotos/${id}/${p.pid}`).once('value').then(snap => {
+            if (!box.isConnected) return;
+            const src = spSafeImage(snap.val());
+            if (!src) { box.innerHTML = '<div class="rsv-empty">写真が見つかりませんでした。</div>'; return; }
+            const img = document.createElement('img');
+            img.src = src;
+            img.alt = '予約票の写真';
+            box.innerHTML = '';
+            box.appendChild(img);
+        }).catch(err => {
+            console.error('予約票の写真の取得に失敗:', err);
+            if (box.isConnected) box.innerHTML = '<div class="rsv-empty">写真を読み込めませんでした。</div>';
+        });
     });
 }
 
-// 写真だけを消す（ご予約の記録は残す）
-function rsvDeletePhoto(id, overlay) {
+// 写真を1枚だけ消す（ご予約の記録と、ほかの写真は残す）
+function rsvDeletePhoto(id, pid, overlay) {
     const o = rsvOrders.find(x => x.id === id);
-    if (!o || !isReservationEditor()) return;
-    if (!confirm(`「${rsvOrderLabel(o)}」の写真を削除しますか？\nご予約の記録は残ります。写真は元に戻せません。`)) return;
-    database.ref('reservationPhotos/' + id).remove()
-        .then(() => database.ref('reservationOrders/' + id).update({ hasPhoto: false, thumb: null, updatedAt: new Date().toISOString() }))
+    if (!o || !o.photos || !o.photos[pid] || !isReservationEditor()) return;
+    if (!confirm(`「${rsvOrderLabel(o)}」のこの写真を削除しますか？\nご予約の記録は残ります。写真は元に戻せません。`)) return;
+    const hasPhoto = Object.keys(o.photos).length > 1;
+    database.ref(`reservationPhotos/${id}/${pid}`).remove()
+        .then(() => database.ref('reservationOrders/' + id).update({ ['photos/' + pid]: null, hasPhoto, updatedAt: new Date().toISOString() }))
         .then(() => {
-            o.hasPhoto = false;
-            delete o.thumb;
-            rsvCloseOverlay(overlay);
-            // ログイン時の表示や一覧に出ている小さな画像も「写真なし」に差し替える
-            document.querySelectorAll('.rsv-thumb[data-id="' + id + '"]').forEach(el => {
-                const empty = document.createElement('div');
-                empty.className = 'rsv-thumb';
-                empty.innerHTML = '写真<br>なし';
-                el.replaceWith(empty);
-            });
+            delete o.photos[pid];
+            o.hasPhoto = hasPhoto;
+            const block = overlay.querySelector(`.rsv-photo-block[data-pid="${pid}"]`);
+            if (block) block.remove();
+            if (!hasPhoto) rsvCloseOverlay(overlay);
+            // ログイン時の表示や一覧に出ている小さな画像も今の状態に差し替える
+            document.querySelectorAll('.rsv-thumb[data-id="' + id + '"]').forEach(el => { el.outerHTML = rsvThumbHtml(o); });
             showToast('写真を削除しました');
         }).catch(err => {
             console.error('写真の削除に失敗:', err);

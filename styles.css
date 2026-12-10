@@ -9928,14 +9928,96 @@ button.rsv-thumb { cursor: pointer; }
 .rsv-req { color: var(--danger); }
 .rsv-hint { font-size: 0.75rem; color: var(--text-muted); margin-top: 4px; }
 .rsv-error { color: var(--danger); font-size: 0.82rem; min-height: 1.3em; }
-.rsv-photo-preview { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
-.rsv-photo-preview[hidden] { display: none; }
-.rsv-photo-preview img {
-    width: 96px;
-    height: 96px;
+.rsv-photo-preview { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
+.rsv-photo-preview:empty { display: none; }
+.rsv-photo-chip { position: relative; width: 84px; height: 84px; }
+.rsv-photo-chip img {
+    width: 100%;
+    height: 100%;
     object-fit: cover;
+    display: block;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-strong);
 }
+.rsv-photo-chip button {
+    position: absolute;
+    top: -8px;
+    right: -8px;
+    width: 28px;
+    height: 28px;
+    border: none;
+    border-radius: 50%;
+    background: var(--danger);
+    color: #fff;
+    font-size: 1rem;
+    line-height: 1;
+    cursor: pointer;
+}
+.rsv-thumb { position: relative; }
+.rsv-thumb-count {
+    position: absolute;
+    right: 2px;
+    bottom: 2px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff;
+    font-size: 0.68rem;
+    font-weight: 700;
+}
+.rsv-photo-block + .rsv-photo-block { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-color); }
+.rsv-photo-bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 0.82rem; color: var(--text-secondary); min-height: 1.2em; }
 
 .rsv-photo-full img { display: block; max-width: 100%; height: auto; margin: 0 auto; border-radius: var(--radius-sm); background: #fff; }
+
+/* 予約情報: カレンダー */
+.rsv-more { margin: 8px 0 0; }
+.rsv-cal-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.rsv-cal-month { font-size: 1.05rem; font-weight: 700; min-width: 7.5em; text-align: center; font-variant-numeric: tabular-nums; }
+.rsv-cal-head .btn:last-child { margin-left: auto; }
+.rsv-cal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 4px; }
+.rsv-cal-week { margin-bottom: 4px; font-size: 0.75rem; color: var(--text-secondary); text-align: center; }
+.rsv-cal-week .is-sun, .rsv-cal-cell.is-sun .rsv-cal-num { color: var(--danger); }
+.rsv-cal-week .is-sat, .rsv-cal-cell.is-sat .rsv-cal-num { color: var(--info); }
+.rsv-cal-cell {
+    min-height: 62px;
+    padding: 4px 2px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    background: var(--surface-overlay);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font-family: inherit;
+    cursor: pointer;
+    overflow: hidden;
+}
+.rsv-cal-cell.is-blank { background: transparent; border-color: transparent; cursor: default; }
+.rsv-cal-cell.is-today { background: var(--gantt-today-bg); }
+.rsv-cal-cell.is-today .rsv-cal-num { font-weight: 700; text-decoration: underline; }
+.rsv-cal-cell.is-selected { border: 2px solid var(--accent-primary); padding: 3px 1px; }
+.rsv-cal-cell:focus-visible { outline: 2px solid var(--accent-secondary); outline-offset: 1px; }
+.rsv-cal-num { font-size: 0.85rem; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.rsv-cal-mark {
+    display: inline-block;
+    max-width: 100%;
+    padding: 0 4px;
+    border-radius: 4px;
+    font-size: 0.66rem;
+    font-weight: 700;
+    line-height: 1.5;
+    white-space: nowrap;
+    color: #fff;
+}
+.rsv-cal-open { background: var(--accent-primary); }
+.rsv-cal-open.is-overdue { background: var(--danger); }
+.rsv-cal-done { background: transparent; color: var(--text-muted); border: 1px solid var(--border-strong); }
+.rsv-cal-deadline { background: var(--warning); color: #1f2937; }
+.rsv-cal-pickup { background: var(--success); }
+.rsv-cal-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 10px; font-size: 0.75rem; color: var(--text-secondary); }
+.rsv-cal-legend .rsv-cal-mark { margin-right: 4px; }
+.rsv-cal-day-head { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border-color); }
+.rsv-cal-line { font-size: 0.88rem; margin-bottom: 8px; overflow-wrap: anywhere; }
+.rsv-cal-line .rsv-cal-mark { margin-right: 6px; }

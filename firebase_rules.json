@@ -154,7 +154,10 @@
       ".read": "auth != null && (auth.token.email === '392@staff.local' || auth.token.email === '260@staff.local' || auth.token.email === '062@staff.local') && (root.child('users/' + auth.uid + '/status').val() === 'approved' || (root.child('users/' + auth.uid).exists() && !root.child('users/' + auth.uid + '/status').exists()))",
       ".write": "auth != null && (auth.token.email === '392@staff.local' || auth.token.email === '260@staff.local') && (root.child('users/' + auth.uid + '/status').val() === 'approved' || (root.child('users/' + auth.uid).exists() && !root.child('users/' + auth.uid + '/status').exists()))",
       "$id": {
-        ".validate": "$id.matches(/^ro-[a-z0-9]+$/) && newData.isString() && newData.val().beginsWith('data:image/jpeg;base64,') && newData.val().length < 2000000"
+        ".validate": "$id.matches(/^ro-[a-z0-9]+$/)",
+        "$pid": {
+          ".validate": "$pid.matches(/^p[a-z0-9]+$/) && newData.isString() && newData.val().beginsWith('data:image/jpeg;base64,') && newData.val().length < 2000000"
+        }
       }
     },
     "$other": {
