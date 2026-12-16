@@ -3319,10 +3319,18 @@ function formatShiftHour(val) {
     return m ? `${h}:${String(m).padStart(2, '0')}` : `${h}:00`;
 }
 
+// 「次の出勤」の帯を光の線が1周する間隔（ミリ秒）。ここを変えれば頻度が変わる
+const NEXT_SWEEP_MS = 6000;
+
 function renderMyShiftCard() {
     const card = document.getElementById('myShiftCard');
     if (!card) return;
     if (!currentUserData) { card.style.display = 'none'; return; }
+
+    // カードは render() のたびに中身を作り直すので、そのままだと光の線が毎回先頭へ戻る。
+    // 時計に合わせた途中位置（負の delay）から始めさせ、描き直しても動きが途切れないようにする
+    card.style.setProperty('--sweep-period', NEXT_SWEEP_MS + 'ms');
+    card.style.setProperty('--sweep-delay', -(performance.now() % NEXT_SWEEP_MS) + 'ms');
 
     const esc = (v) => String(v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
     const myName = getMyEmployeeName();

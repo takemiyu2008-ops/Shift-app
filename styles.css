@@ -8871,6 +8871,54 @@ body.print-layout .shift-bar .shift-time {
     background: linear-gradient(135deg, rgba(99, 102, 241, 0.18), rgba(139, 92, 246, 0.10));
     border: 1px solid rgba(99, 102, 241, 0.3);
     border-radius: var(--radius-md);
+    /* 下の光の線（::after）を帯の角丸の中に収める */
+    position: relative;
+    overflow: hidden;
+}
+
+/* レーダー風の光の線: 左→右へ横切り、しばらく休んで繰り返す。
+   帯と同じ幅の透明な板の右端近くに線を描き、板ごと transform で滑らせる（GPU合成だけで済む）。
+   周期と開始位置は renderMyShiftCard() が --sweep-period / --sweep-delay で渡す */
+.my-shift-next:not(.is-none)::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(90deg,
+            transparent 75%,
+            rgba(255, 255, 255, 0.10) 96.5%,
+            rgba(255, 255, 255, 0.8) 99.2%,
+            transparent 100%);
+    transform: translateX(-100%);
+    animation: nextSweep var(--sweep-period, 6s) linear infinite;
+    animation-delay: var(--sweep-delay, 0s);
+}
+
+/* 白地のライトテーマでは白い線が見えないので藍色にする */
+:root[data-theme="light"] .my-shift-next:not(.is-none)::after {
+    background: linear-gradient(90deg,
+            transparent 75%,
+            rgba(99, 102, 241, 0.12) 96.5%,
+            rgba(99, 102, 241, 0.7) 99.2%,
+            transparent 100%);
+}
+
+/* 最初の1/4で横切り、残りは帯の外（残光まで出きった位置）で休む */
+@keyframes nextSweep {
+    0% {
+        transform: translateX(-100%);
+    }
+
+    25%,
+    100% {
+        transform: translateX(30%);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .my-shift-next:not(.is-none)::after {
+        display: none;
+    }
 }
 
 .my-shift-next.is-working {
