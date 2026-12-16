@@ -3325,14 +3325,13 @@ const NEXT_SWEEP_MS = 6000;
 // 直近の renderMyShiftCard() が求めた「次の出勤」（{date, startHour}）。無ければ null
 let myNextShift = null;
 
-// ガントチャート上の本人のバーに目印を付ける。全部に白枠（is-mine）、「次の出勤」の1本だけ光の線（is-next）。
+// ガントチャート上の本人の「次の出勤」のバー1本に、光の線の目印（is-next）を付ける。
 // バーは render() のたびに作り直されるので、ガントと自分のシフトカードの両方を描いた後に毎回呼ぶ
 function markMyShiftBars() {
     const myName = currentUserData ? getMyEmployeeName() : null;
     document.querySelectorAll('#ganttBody .shift-bar').forEach(bar => {
         const d = bar._shiftData;
         const mine = !!(myName && d && d.name === myName && !d.isDayOff);
-        bar.classList.toggle('is-mine', mine);
         const row = bar.closest('.gantt-row');
         // 夜勤の翌日継続分は除き、開始日のバー1本だけにする
         const isNext = mine && !!myNextShift && !d.isOvernightContinuation

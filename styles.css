@@ -1159,19 +1159,9 @@ body {
     }
 }
 
-/* ログイン本人のバーの目印（JS の markMyShiftBars が付ける）。動かない白い細枠で、人数分のバーの中から見つけやすくする。
-   内側に引くので行からはみ出さない。「次の出勤」の1本（.is-next）には、さらに自分のシフトカードと同じ光の線が走る
-   （線の定義は .my-shift-next の所にまとめてある） */
-.shift-bar.is-mine {
-    outline: 2px solid rgba(255, 255, 255, 0.9);
-    outline-offset: -2px;
-}
-
+/* ログイン本人の「次の出勤」のバー（JS の markMyShiftBars が .is-next を付ける）には、
+   自分のシフトカードと同じ光の線が走る。線の定義は .my-shift-next の所にまとめてある */
 @media print {
-    .shift-bar.is-mine {
-        outline: none;
-    }
-
     .shift-bar.is-next::after {
         display: none;
     }
@@ -8922,6 +8912,19 @@ body.print-layout .shift-bar .shift-time {
             transparent 100%);
 }
 
+/* バーは地の色が明るい（橙・緑など）ので、暗い帯と同じ薄さでは埋もれる。芯を真っ白に、残光も濃くする。
+   バーには色が付いているのでライトテーマでも白のまま */
+.shift-bar.is-next::after,
+:root[data-theme="light"] .shift-bar.is-next::after {
+    z-index: 3; /* 業務（タスク）の色帯より手前に出す */
+    background: linear-gradient(90deg,
+            transparent 55%,
+            rgba(255, 255, 255, 0.35) 93%,
+            #fff 97%,
+            #fff 99%,
+            transparent 100%);
+}
+
 /* 最初の1/4で横切り、残りは帯の外（残光まで出きった位置）で休む */
 @keyframes nextSweep {
     0% {
@@ -8930,7 +8933,7 @@ body.print-layout .shift-bar .shift-time {
 
     25%,
     100% {
-        transform: translateX(30%);
+        transform: translateX(45%);
     }
 }
 
@@ -8940,6 +8943,11 @@ body.print-layout .shift-bar .shift-time {
     .shift-bar.is-next::after {
         opacity: 0.55;
         animation-name: nextSweepGentle;
+    }
+
+    /* バーの上は薄めると見えなくなるので、遅くするだけに留める */
+    .shift-bar.is-next::after {
+        opacity: 0.9;
     }
 }
 
@@ -8951,7 +8959,7 @@ body.print-layout .shift-bar .shift-time {
 
     45%,
     100% {
-        transform: translateX(30%);
+        transform: translateX(45%);
     }
 }
 
