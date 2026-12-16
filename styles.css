@@ -8915,9 +8915,23 @@ body.print-layout .shift-bar .shift-time {
     }
 }
 
+/* 「視差効果を減らす」がオンの端末でも線は出す（主の判断）。代わりに薄く・ゆっくりにして刺激を抑える */
 @media (prefers-reduced-motion: reduce) {
     .my-shift-next:not(.is-none)::after {
-        display: none;
+        opacity: 0.55;
+        animation-name: nextSweepGentle;
+    }
+}
+
+/* 弱めた版: 周期の45%（6秒周期なら約2秒強）かけて横切る */
+@keyframes nextSweepGentle {
+    0% {
+        transform: translateX(-100%);
+    }
+
+    45%,
+    100% {
+        transform: translateX(30%);
     }
 }
 
