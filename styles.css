@@ -1159,6 +1159,24 @@ body {
     }
 }
 
+/* ログイン本人のバーの目印（JS の markMyShiftBars が付ける）。動かない白い細枠で、人数分のバーの中から見つけやすくする。
+   内側に引くので行からはみ出さない。「次の出勤」の1本（.is-next）には、さらに自分のシフトカードと同じ光の線が走る
+   （線の定義は .my-shift-next の所にまとめてある） */
+.shift-bar.is-mine {
+    outline: 2px solid rgba(255, 255, 255, 0.9);
+    outline-offset: -2px;
+}
+
+@media print {
+    .shift-bar.is-mine {
+        outline: none;
+    }
+
+    .shift-bar.is-next::after {
+        display: none;
+    }
+}
+
 /* 自分のシフトカードの日タップで飛んできた時の一時強調（JS が3秒で外す） */
 .gantt-row.focus-row .gantt-timeline {
     background: rgba(99, 102, 241, 0.12);
@@ -8879,7 +8897,8 @@ body.print-layout .shift-bar .shift-time {
 /* レーダー風の光の線: 左→右へ横切り、しばらく休んで繰り返す。
    帯と同じ幅の透明な板の右端近くに線を描き、板ごと transform で滑らせる（GPU合成だけで済む）。
    周期と開始位置は renderMyShiftCard() が --sweep-period / --sweep-delay で渡す */
-.my-shift-next:not(.is-none)::after {
+.my-shift-next:not(.is-none)::after,
+.shift-bar.is-next::after {
     content: '';
     position: absolute;
     inset: 0;
@@ -8917,7 +8936,8 @@ body.print-layout .shift-bar .shift-time {
 
 /* 「視差効果を減らす」がオンの端末でも線は出す（主の判断）。代わりに薄く・ゆっくりにして刺激を抑える */
 @media (prefers-reduced-motion: reduce) {
-    .my-shift-next:not(.is-none)::after {
+    .my-shift-next:not(.is-none)::after,
+    .shift-bar.is-next::after {
         opacity: 0.55;
         animation-name: nextSweepGentle;
     }

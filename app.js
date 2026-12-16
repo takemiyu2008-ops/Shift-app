@@ -3311,6 +3311,7 @@ function setMyEmployeeName(name) {
     database.ref('users/' + currentUser.uid).update({ employeeName: name || null })
         .catch(err => console.error('従業員名の保存に失敗:', err));
     renderMyShiftCard();
+    markMyShiftBars();
 }
 
 function formatShiftHour(val) {
@@ -3321,6 +3322,31 @@ function formatShiftHour(val) {
 
 // 「次の出勤」の帯を光の線が1周する間隔（ミリ秒）。ここを変えれば頻度が変わる
 const NEXT_SWEEP_MS = 6000;
+// 直近の renderMyShiftCard() が求めた「次の出勤」（{date, startHour}）。無ければ null
+let myNextShift = null;
+
+// ガントチャート上の本人のバーに目印を付ける。全部に白枠（is-mine）、「次の出勤」の1本だけ光の線（is-next）。
+// バーは render() のたびに作り直されるので、ガントと自分のシフトカードの両方を描いた後に毎回呼ぶ
+function markMyShiftBars() {
+    const myName = currentUserData ? getMyEmployeeName() : null;
+    document.querySelectorAll('#ganttBody .shift-bar').forEach(bar => {
+        const d = bar._shiftData;
+        const mine = !!(myName && d && d.name === myName && !d.isDayOff);
+        bar.classList.toggle('is-mine', mine);
+        const row = bar.closest('.gantt-row');
+        // 夜勤の翌日継続分は除き、開始日のバー1本だけにする
+        const isNext = mine && !!myNextShift && !d.isOvernightContinuation
+            && !!row && row.dataset.date === myNextShift.date
+            && Number(d.startHour) === Number(myNextShift.startHour);
+        if (isNext && !bar.classList.contains('is-next')) {
+            // 帯と同じく時計に合わせた位置から始め、上の帯と同時に走らせる。
+            // 走っている最中に delay を書き換えると位置がずれるので、付ける瞬間だけ設定する
+            bar.style.setProperty('--sweep-period', NEXT_SWEEP_MS + 'ms');
+            bar.style.setProperty('--sweep-delay', -(performance.now() % NEXT_SWEEP_MS) + 'ms');
+        }
+        bar.classList.toggle('is-next', isNext);
+    });
+}
 
 function renderMyShiftCard() {
     const card = document.getElementById('myShiftCard');
@@ -3331,6 +3357,7 @@ function renderMyShiftCard() {
     // 時計に合わせた途中位置（負の delay）から始めさせ、描き直しても動きが途切れないようにする
     card.style.setProperty('--sweep-period', NEXT_SWEEP_MS + 'ms');
     card.style.setProperty('--sweep-delay', -(performance.now() % NEXT_SWEEP_MS) + 'ms');
+    myNextShift = null; // 下で「次の出勤」が見つかったら入れ直す
 
     const esc = (v) => String(v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
     const myName = getMyEmployeeName();
@@ -3367,6 +3394,8 @@ function renderMyShiftCard() {
         const end = s.overnight ? 24 : s.endHour;
         return end > nowHour;
     });
+
+    if (next) myNextShift = { date: next.date, startHour: next.startHour };
 
     let nextHtml;
     if (!next) {
@@ -5370,6 +5399,7 @@ function render() {
     const scrollTop = ganttContainer ? ganttContainer.scrollTop : 0;
     renderTimeHeader(); renderGanttBody(formatDate(new Date())); renderLegend(); updatePeriodDisplay(); updateMessageBar(); renderScheduleList();
     renderMyShiftCard();
+    markMyShiftBars();
     if (ganttContainer) {
         ganttContainer.scrollLeft = scrollLeft;
         ganttContainer.scrollTop = scrollTop;
