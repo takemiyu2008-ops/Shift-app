@@ -9099,27 +9099,68 @@ body.print-layout .shift-bar .shift-time {
     animation-duration: 4s;
 }
 
-/* 歩きの2コマを交互に見せる */
-.ito-pet.has-f2 .ito-f1 {
-    animation: itoFrameA 0.4s steps(1) infinite;
+/* 絵が2枚ある時、2枚目は状態ごとの切り替え（下）が動かすまで隠しておく */
+.ito-f2 {
+    visibility: hidden;
+}
+
+/* もうすぐ出勤: 歩きの2コマを交互に見せる（足踏み） */
+.ito-pet[data-mood="soon"].has-f2 .ito-f1 {
+    animation: itoFrameA 0.6s steps(1) infinite;
     animation-delay: var(--ito-delay, 0s);
 }
 
-.ito-pet.has-f2 .ito-f2 {
-    animation: itoFrameB 0.4s steps(1) infinite;
+.ito-pet[data-mood="soon"].has-f2 .ito-f2 {
+    animation: itoFrameB 0.6s steps(1) infinite;
     animation-delay: var(--ito-delay, 0s);
 }
 
+/* のんびり: 12秒ごとに、立ち姿（2枚目）から座り込んでおすわり（1枚目）になる */
+.ito-pet[data-mood="idle"].has-f2 .ito-f1 {
+    animation: itoSitShow 12s steps(1) infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-pet[data-mood="idle"].has-f2 .ito-f2 {
+    animation: itoStandShow 12s steps(1) infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-pet[data-mood="idle"].has-f2 .ito-body {
+    animation-name: itoSitDown;
+    animation-duration: 12s;
+}
+
+/* 寝息: z を3つ、1秒ずつずらして頭の上から右上へ漂わせる */
 .ito-zzz {
     position: absolute;
-    right: 8px;
-    top: 2px;
+    right: 14px;
+    top: 14px;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+}
+
+.ito-zzz i {
+    position: absolute;
+    left: 0;
+    top: 0;
+    font-style: normal;
     font-size: 0.7rem;
     font-weight: 700;
+    line-height: 1;
     color: var(--text-secondary);
-    pointer-events: none;
-    animation: itoZzz 4s ease-out infinite;
+    opacity: 0;
+    animation: itoZzz 3s linear infinite;
     animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-zzz i:nth-child(2) {
+    animation-delay: calc(var(--ito-delay, 0s) + 1s);
+}
+
+.ito-zzz i:nth-child(3) {
+    animation-delay: calc(var(--ito-delay, 0s) + 2s);
 }
 
 .ito-pet.is-talking .ito-zzz {
@@ -9189,9 +9230,33 @@ body.print-layout .shift-bar .shift-time {
 }
 
 @keyframes itoZzz {
-    0% { opacity: 0; transform: translate(0, 6px); }
-    30% { opacity: 1; }
-    100% { opacity: 0; transform: translate(6px, -6px); }
+    0% { opacity: 0; transform: translate(0, 4px) scale(0.6); }
+    20% { opacity: 1; }
+    70% { opacity: 1; }
+    100% { opacity: 0; transform: translate(16px, -16px) scale(1.3); }
+}
+
+/* 立ち姿は最初の12%（約1.4秒）だけ。そのあと座る */
+@keyframes itoStandShow {
+    0% { visibility: visible; }
+    12% { visibility: hidden; }
+}
+
+@keyframes itoSitShow {
+    0% { visibility: hidden; }
+    12% { visibility: visible; }
+}
+
+/* 座り込む瞬間に沈んで戻り、あとは小さく揺れる */
+@keyframes itoSitDown {
+    0%, 11.9% { transform: translateY(0) scale(1, 1); }
+    12% { transform: translateY(0) scale(1.1, 0.86); }
+    15% { transform: translateY(0) scale(0.97, 1.04); }
+    18%, 40% { transform: translateY(0) scale(1, 1); }
+    55% { transform: translateY(-2px) scale(1, 1); }
+    70% { transform: translateY(0) scale(1, 1); }
+    85% { transform: translateY(-2px) scale(1, 1); }
+    100% { transform: translateY(0) scale(1, 1); }
 }
 
 @keyframes itoPoke {
@@ -9200,38 +9265,51 @@ body.print-layout .shift-bar .shift-time {
     100% { transform: translateY(0) scale(1, 1); }
 }
 
-/* スマホ: 帯の行数をなるべく増やさないよう舞台を狭める（歩く距離も短くなる） */
+/* スマホ: いとを帯の行に並べると1行増えて「自分のシフト」が縦に伸びる（主の指摘 12/17）。
+   そこで、いとは帯の右下に重ねて置き（行を取らない）、文字側は見出し語「次の出勤」を畳んで
+   空いた幅に収める。帯の高さは、いとが居ない時と同じになる */
 @media (max-width: 768px) {
-    .ito-pet {
-        --ito-walk: 20px;
-        width: 64px;
+    .my-shift-next.has-ito {
+        padding-right: 60px;
+        column-gap: 10px;
     }
 
-    .ito-walker {
-        left: 10px;
+    .my-shift-next.has-ito .my-shift-next-label {
+        display: none;
+    }
+
+    .my-shift-next.has-ito .ito-pet {
+        --ito-walk: 16px;
+        position: absolute;
+        right: 4px;
+        bottom: 2px;
+        width: 56px;
+        height: 46px;
+        margin: 0;
+    }
+
+    .my-shift-next.has-ito .ito-walker {
+        left: 8px;
+        width: 40px;
+        height: 40px;
+    }
+
+    .my-shift-next.has-ito .ito-pet[data-mood="soon"] .ito-walker {
+        left: 0;
+    }
+
+    .my-shift-next.has-ito .ito-zzz {
+        right: 12px;
+        top: 12px;
     }
 }
 
-/* 「視差効果を減らす」がオンの端末: 歩き・跳ねは止め、絵の切り替えとゆっくりした呼吸だけ残す */
+/* 「視差効果を減らす」がオンの端末でも、歩き・座り込み・寝息は止めない（光の線と同じく主の判断）。
+   いちばん刺激の強い「跳ね続ける」だけ、ゆっくりした揺れに替える */
 @media (prefers-reduced-motion: reduce) {
-    .ito-pet[data-mood] .ito-walker {
-        left: calc(50% - 22px);
-        animation: none;
-    }
-
-    .ito-pet[data-mood] .ito-body,
-    .ito-pet.is-poked .ito-body {
-        animation: itoBreathe 6s ease-in-out infinite;
-    }
-
-    .ito-pet.has-f2 .ito-f1,
-    .ito-pet.has-f2 .ito-f2,
-    .ito-zzz {
-        animation: none;
-    }
-
-    .ito-pet.has-f2 .ito-f2 {
-        visibility: hidden;
+    .ito-pet[data-mood="work"] .ito-body {
+        animation-name: itoBob;
+        animation-duration: 3s;
     }
 }
 

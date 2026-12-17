@@ -3352,16 +3352,18 @@ function markMyShiftBars() {
 // ==========================================
 // いと（「次の出勤」の帯に住むドット絵）
 // ==========================================
-// 絵は ito/ito-<名前>.png（sit は必須。sleep / walk1 は無ければ sit で代用する）。
+// 絵は ito/ito-<名前>.png（sit は必須。ほかは無ければ sit で代用する）。
 // 主がフリーピックで作った1枚絵から切り抜いたもの（176px四方・背景透明・足元を下端に揃えてある）。
+// walk2 だけは walk1 の脚を寄せて作った合成（脚が交差する瞬間の形）。本物の2コマ目が来たら差し替える
 // 住所の末尾に ?ito=work|soon|sleep|idle を付けると、確認用に状態を固定できる
-const ITO_VER = '20261217e';
+const ITO_VER = '20261217f';
 // 動きの周期（styles.css の ito* アニメーション）はすべてこの約数にしてある。
 // カードを描き直しても動きが頭へ戻らないよう、時計に合わせた負の delay を渡すため
 const ITO_SYNC_MS = 12000;
 const ITO_MOODS = ['work', 'soon', 'sleep', 'idle'];
-// 歩きは今は1コマ。ito-walk2.png を足したら soon を ['walk1', 'walk2'] にすると2コマで歩く
-const ITO_FRAMES = { work: ['sit'], idle: ['sit'], sleep: ['sleep'], soon: ['walk1'] };
+// 状態ごとの絵（1枚目, 2枚目）。2枚ある時の切り替え方は styles.css が状態ごとに決める:
+//   soon = 歩きの2コマを交互に / idle = 立ち姿(walk1) からおすわり(sit) へ座り込む
+const ITO_FRAMES = { work: ['sit'], idle: ['sit', 'walk1'], sleep: ['sleep'], soon: ['walk1', 'walk2'] };
 const itoMissing = new Set(); // 読めなかった絵の名前。次からは最初から代用する
 let itoPokeTimer = null, itoTalkTimer = null;
 
@@ -3408,7 +3410,7 @@ function itoPetHtml(mood, say) {
     return `<button type="button" class="ito-pet${frames.length > 1 ? ' has-f2' : ''}" data-mood="${mood}" data-say="${say}" aria-label="いと" title="いと">
                 <span class="ito-say" hidden></span>
                 <span class="ito-walker"><span class="ito-body">${imgs}</span></span>
-                ${mood === 'sleep' ? '<span class="ito-zzz" aria-hidden="true">Zzz</span>' : ''}
+                ${mood === 'sleep' ? '<span class="ito-zzz" aria-hidden="true"><i>z</i><i>z</i><i>Z</i></span>' : ''}
             </button>`;
 }
 
@@ -3426,7 +3428,12 @@ function itoWire(root) {
             tmp.innerHTML = itoPetHtml(pet.dataset.mood, pet.dataset.say);
             const fresh = tmp.firstElementChild;
             if (fresh) { pet.replaceWith(fresh); itoWire(parent); }
-            else pet.remove();
+            else {
+                // おすわりの絵すら無い → いとを消し、帯に空けておいた場所も戻す
+                const band = pet.closest('.my-shift-next');
+                if (band) band.classList.remove('has-ito');
+                pet.remove();
+            }
         };
     });
     pet.onclick = () => itoPoke(pet);
@@ -3523,7 +3530,7 @@ function renderMyShiftCard() {
 
     let nextHtml;
     if (!next) {
-        nextHtml = `<div class="my-shift-next is-none"><span class="my-shift-next-label">次の出勤</span><span>今後7日間の出勤予定はありません</span>${itoHtml}</div>`;
+        nextHtml = `<div class="my-shift-next is-none${itoHtml ? ' has-ito' : ''}"><span class="my-shift-next-label">次の出勤</span><span>今後7日間の出勤予定はありません</span>${itoHtml}</div>`;
     } else {
         const d = new Date(next.date + 'T00:00:00');
         const dow = d.getDay();
@@ -3537,7 +3544,7 @@ function renderMyShiftCard() {
         else badge = `あと${diffDays}日`;
         const endLabel = next.overnight ? `翌${formatShiftHour(next.endHour)}` : formatShiftHour(next.endHour);
         nextHtml = `
-            <div class="my-shift-next${isWorking ? ' is-working' : ''}">
+            <div class="my-shift-next${isWorking ? ' is-working' : ''}${itoHtml ? ' has-ito' : ''}">
                 <span class="my-shift-next-label">次の出勤</span>
                 <span class="my-shift-next-date"><span class="${dowCls}">${d.getMonth() + 1}/${d.getDate()}（${dayNames[dow]}）</span></span>
                 <span class="my-shift-next-time">${formatShiftHour(next.startHour)}〜${endLabel}</span>
