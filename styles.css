@@ -9009,6 +9009,232 @@ body.print-layout .shift-bar .shift-time {
     white-space: nowrap;
 }
 
+/* ----------------------------------------
+   いと（「次の出勤」の帯の右端に住むドット絵）
+   状態は data-mood（work / soon / sleep / idle）で app.js の itoMood() が決める。
+   周期はすべて 12秒（ITO_SYNC_MS）の約数。開始位置は --ito-delay で時計に合わせる
+   ---------------------------------------- */
+.ito-pet {
+    position: relative;
+    flex: none;
+    --ito-walk: 52px; /* 歩く距離 = 舞台の幅 − いと 44px */
+    width: 96px;   /* 歩く余地を含めた舞台の幅 */
+    height: 56px;
+    margin: -8px 0 -8px auto; /* 帯の高さを増やさないよう上下にはみ出させる */
+    padding: 0;
+    border: 0;
+    background: none;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+/* バッジといとは一組で右端に寄せる（帯が折り返す幅でも離れ離れにしない） */
+.my-shift-next-tail {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+}
+
+.my-shift-next-tail .ito-pet {
+    margin-left: 0;
+}
+
+/* ひと言が出ている間は、下敷きになるバッジを隠す（半分だけ覗くのを防ぐ） */
+.my-shift-next-tail:has(.ito-pet.is-talking) .my-shift-next-badge {
+    visibility: hidden;
+}
+
+.ito-walker {
+    position: absolute;
+    left: 26px; /* 舞台の中央 */
+    bottom: 0;
+    width: 44px;
+    height: 44px;
+}
+
+.ito-body {
+    position: absolute;
+    inset: 0;
+    transform-origin: 50% 100%;
+    animation: itoBob 3s ease-in-out infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-body img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    user-select: none;
+    -webkit-user-drag: none;
+    pointer-events: none;
+}
+
+/* 勤務中: 元気に跳ねる */
+.ito-pet[data-mood="work"] .ito-body {
+    animation-name: itoHop;
+    animation-duration: 0.6s;
+}
+
+/* もうすぐ出勤: 舞台を左右にそわそわ歩く（折り返しで向きを変える） */
+.ito-pet[data-mood="soon"] .ito-walker {
+    left: 0;
+    animation: itoPace 6s linear infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-pet[data-mood="soon"] .ito-body {
+    animation-name: itoHop;
+    animation-duration: 0.4s;
+    animation-timing-function: linear;
+}
+
+/* 夜: 眠ってゆっくり呼吸 */
+.ito-pet[data-mood="sleep"] .ito-body {
+    animation-name: itoBreathe;
+    animation-duration: 4s;
+}
+
+/* 歩きの2コマを交互に見せる */
+.ito-pet.has-f2 .ito-f1 {
+    animation: itoFrameA 0.4s steps(1) infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-pet.has-f2 .ito-f2 {
+    animation: itoFrameB 0.4s steps(1) infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-zzz {
+    position: absolute;
+    right: 8px;
+    top: 2px;
+    font-size: 0.7rem;
+    font-weight: 700;
+    color: var(--text-secondary);
+    pointer-events: none;
+    animation: itoZzz 4s ease-out infinite;
+    animation-delay: var(--ito-delay, 0s);
+}
+
+.ito-pet.is-talking .ito-zzz {
+    display: none;
+}
+
+/* タップ: ひと跳ね（どの状態でも同じ） */
+.ito-pet.is-poked .ito-body {
+    animation: itoPoke 0.5s ease-out 1;
+}
+
+/* ひと言。帯は overflow: hidden なので、帯の中・いとの左隣に出す */
+.ito-say {
+    position: absolute;
+    right: 100%;
+    top: 50%;
+    transform: translateY(-50%);
+    margin-right: 4px;
+    padding: 4px 10px;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    font-size: 0.8rem;
+    font-weight: 600;
+    white-space: nowrap;
+    box-shadow: var(--shadow-sm);
+    pointer-events: none;
+    z-index: 2;
+}
+
+.ito-say[hidden] {
+    display: none;
+}
+
+@keyframes itoBob {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-2px); }
+}
+
+@keyframes itoHop {
+    0%, 100% { transform: translateY(0) scale(1.05, 0.95); }
+    50% { transform: translateY(-7px) scale(0.97, 1.03); }
+}
+
+@keyframes itoBreathe {
+    0%, 100% { transform: scale(1, 1); }
+    50% { transform: scale(1.03, 1.06); }
+}
+
+@keyframes itoPace {
+    0% { transform: translateX(0) scaleX(1); }
+    46% { transform: translateX(var(--ito-walk)) scaleX(1); }
+    50% { transform: translateX(var(--ito-walk)) scaleX(-1); }
+    96% { transform: translateX(0) scaleX(-1); }
+    100% { transform: translateX(0) scaleX(1); }
+}
+
+@keyframes itoFrameA {
+    0% { visibility: visible; }
+    50% { visibility: hidden; }
+}
+
+@keyframes itoFrameB {
+    0% { visibility: hidden; }
+    50% { visibility: visible; }
+}
+
+@keyframes itoZzz {
+    0% { opacity: 0; transform: translate(0, 6px); }
+    30% { opacity: 1; }
+    100% { opacity: 0; transform: translate(6px, -6px); }
+}
+
+@keyframes itoPoke {
+    0% { transform: translateY(0) scale(1.1, 0.9); }
+    40% { transform: translateY(-10px) scale(0.95, 1.05); }
+    100% { transform: translateY(0) scale(1, 1); }
+}
+
+/* スマホ: 帯の行数をなるべく増やさないよう舞台を狭める（歩く距離も短くなる） */
+@media (max-width: 768px) {
+    .ito-pet {
+        --ito-walk: 20px;
+        width: 64px;
+    }
+
+    .ito-walker {
+        left: 10px;
+    }
+}
+
+/* 「視差効果を減らす」がオンの端末: 歩き・跳ねは止め、絵の切り替えとゆっくりした呼吸だけ残す */
+@media (prefers-reduced-motion: reduce) {
+    .ito-pet[data-mood] .ito-walker {
+        left: calc(50% - 22px);
+        animation: none;
+    }
+
+    .ito-pet[data-mood] .ito-body,
+    .ito-pet.is-poked .ito-body {
+        animation: itoBreathe 6s ease-in-out infinite;
+    }
+
+    .ito-pet.has-f2 .ito-f1,
+    .ito-pet.has-f2 .ito-f2,
+    .ito-zzz {
+        animation: none;
+    }
+
+    .ito-pet.has-f2 .ito-f2 {
+        visibility: hidden;
+    }
+}
+
 .my-shift-next.is-working .my-shift-next-badge {
     background: var(--success);
 }

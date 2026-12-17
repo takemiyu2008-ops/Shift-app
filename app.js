@@ -2207,10 +2207,12 @@ function updateNowLine() {
 let nowLineTimer = null;
 function startNowLineTimer() {
     if (nowLineTimer) return;
-    nowLineTimer = setInterval(updateNowLine, 60 * 1000);
+    // いとの状態も同じ1分刻みで見直す（updateNowLine は今日が表示外だと早戻りするので別に呼ぶ）
+    const tick = () => { updateNowLine(); updateItoMood(); };
+    nowLineTimer = setInterval(tick, 60 * 1000);
     // iOS はバックグラウンドでタイマーが止まるため、復帰時に再同期する
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') updateNowLine();
+        if (document.visibilityState === 'visible') tick();
     });
 }
 
@@ -3347,6 +3349,125 @@ function markMyShiftBars() {
     });
 }
 
+// ==========================================
+// いと（「次の出勤」の帯に住むドット絵）
+// ==========================================
+// 絵は ito/ito-<名前>.png（sit は必須。sleep / walk1 は無ければ sit で代用する）。
+// 主がフリーピックで作った1枚絵から切り抜いたもの（176px四方・背景透明・足元を下端に揃えてある）。
+// 住所の末尾に ?ito=work|soon|sleep|idle を付けると、確認用に状態を固定できる
+const ITO_VER = '20261217e';
+// 動きの周期（styles.css の ito* アニメーション）はすべてこの約数にしてある。
+// カードを描き直しても動きが頭へ戻らないよう、時計に合わせた負の delay を渡すため
+const ITO_SYNC_MS = 12000;
+const ITO_MOODS = ['work', 'soon', 'sleep', 'idle'];
+// 歩きは今は1コマ。ito-walk2.png を足したら soon を ['walk1', 'walk2'] にすると2コマで歩く
+const ITO_FRAMES = { work: ['sit'], idle: ['sit'], sleep: ['sleep'], soon: ['walk1'] };
+const itoMissing = new Set(); // 読めなかった絵の名前。次からは最初から代用する
+let itoPokeTimer = null, itoTalkTimer = null;
+
+function itoSrc(name) { return `ito/ito-${name}.png?v=${ITO_VER}`; }
+
+function itoForcedMood() {
+    try {
+        const m = new URLSearchParams(location.search).get('ito');
+        return ITO_MOODS.includes(m) ? m : null;
+    } catch (e) { return null; }
+}
+
+// 状態を決める。next は「終業がまだ来ていない最初のシフト」（{date, startHour}）か null。
+// 優先順: 勤務中 > 出勤まで60分以内 > 夜（22〜5時）は眠る > のんびり
+function itoMood(next, now = new Date()) {
+    const forced = itoForcedMood();
+    if (forced) return forced;
+    if (next) {
+        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const days = Math.round((new Date(next.date + 'T00:00:00') - today) / 86400000);
+        const hoursUntil = days * 24 + Number(next.startHour) - (now.getHours() + now.getMinutes() / 60);
+        if (hoursUntil <= 0) return 'work';
+        if (hoursUntil <= 1) return 'soon';
+    }
+    const h = now.getHours();
+    return (h >= 22 || h < 5) ? 'sleep' : 'idle';
+}
+
+// タップした時のひと言
+function itoSayText(mood, next) {
+    if (mood === 'work') return 'おしごと がんばって！';
+    if (mood === 'soon') return 'もうすぐ出勤だよ';
+    if (mood === 'sleep') return 'むにゃ…';
+    if (!next) return 'ゆっくり休んでね';
+    const d = new Date(next.date + 'T00:00:00');
+    return `次は ${d.getMonth() + 1}/${d.getDate()} だよ`;
+}
+
+function itoPetHtml(mood, say) {
+    if (itoMissing.has('sit')) return ''; // 絵がまだ置かれていない → 何も出さない
+    let frames = ITO_FRAMES[mood].filter(n => !itoMissing.has(n));
+    if (!frames.length) frames = ['sit'];
+    const imgs = frames.map((n, i) => `<img class="ito-f${i + 1}" data-ito="${n}" src="${itoSrc(n)}" alt="" draggable="false">`).join('');
+    return `<button type="button" class="ito-pet${frames.length > 1 ? ' has-f2' : ''}" data-mood="${mood}" data-say="${say}" aria-label="いと" title="いと">
+                <span class="ito-say" hidden></span>
+                <span class="ito-walker"><span class="ito-body">${imgs}</span></span>
+                ${mood === 'sleep' ? '<span class="ito-zzz" aria-hidden="true">Zzz</span>' : ''}
+            </button>`;
+}
+
+// root の中のいとに、動きの開始位置・絵が無い時の代用・タップを結び付ける
+function itoWire(root) {
+    const pet = root && root.querySelector('.ito-pet');
+    if (!pet) return;
+    pet.style.setProperty('--ito-delay', -(performance.now() % ITO_SYNC_MS) + 'ms');
+    pet.querySelectorAll('img').forEach(img => {
+        img.onerror = () => {
+            itoMissing.add(img.dataset.ito);
+            if (!pet.isConnected) return; // もう1枚の失敗で既に描き直した
+            const parent = pet.parentElement;
+            const tmp = document.createElement('div');
+            tmp.innerHTML = itoPetHtml(pet.dataset.mood, pet.dataset.say);
+            const fresh = tmp.firstElementChild;
+            if (fresh) { pet.replaceWith(fresh); itoWire(parent); }
+            else pet.remove();
+        };
+    });
+    pet.onclick = () => itoPoke(pet);
+}
+
+// タップ: ひと跳ねして、ひと言を2.5秒出す。眠っている時はその間だけ起きる
+function itoPoke(pet) {
+    const say = pet.querySelector('.ito-say');
+    const f1 = pet.querySelector('.ito-f1');
+    const asleep = !!f1 && f1.dataset.ito === 'sleep';
+    pet.classList.remove('is-poked');
+    void pet.offsetWidth; // 連打しても跳ね直すよう、アニメーションを掛け直す
+    pet.classList.add('is-poked', 'is-talking');
+    if (say) { say.textContent = pet.dataset.say; say.hidden = false; }
+    if (asleep) f1.src = itoSrc('sit');
+    clearTimeout(itoPokeTimer);
+    clearTimeout(itoTalkTimer);
+    itoPokeTimer = setTimeout(() => pet.classList.remove('is-poked'), 500);
+    itoTalkTimer = setTimeout(() => {
+        pet.classList.remove('is-talking');
+        if (say) say.hidden = true;
+        if (asleep) f1.src = itoSrc('sleep');
+    }, 2500);
+}
+
+// 毎分呼ぶ。状態が変わった時（出勤60分前になった・勤務が始まった／終わった・夜になった）だけカードを描き直す
+function updateItoMood() {
+    const card = document.getElementById('myShiftCard');
+    const pet = card && card.querySelector('.ito-pet');
+    if (!pet) return;
+    const now = new Date();
+    const todayStr = formatDate(now);
+    const next = myNextShift;
+    const ended = !!next && (next.date < todayStr
+        || (next.date === todayStr && (next.overnight ? 24 : next.endHour) <= now.getHours() + now.getMinutes() / 60));
+    if (ended || itoMood(next, now) !== pet.dataset.mood) {
+        renderMyShiftCard();
+        markMyShiftBars();
+    }
+}
+
 function renderMyShiftCard() {
     const card = document.getElementById('myShiftCard');
     if (!card) return;
@@ -3394,11 +3515,15 @@ function renderMyShiftCard() {
         return end > nowHour;
     });
 
-    if (next) myNextShift = { date: next.date, startHour: next.startHour };
+    if (next) myNextShift = { date: next.date, startHour: next.startHour, endHour: next.endHour, overnight: !!next.overnight };
+
+    // いと（帯の右端）。状態は時間帯と出勤までの時間で決まる
+    const itoM = itoMood(next || null, now);
+    const itoHtml = itoPetHtml(itoM, itoSayText(itoM, next || null));
 
     let nextHtml;
     if (!next) {
-        nextHtml = `<div class="my-shift-next is-none"><span class="my-shift-next-label">次の出勤</span><span>今後7日間の出勤予定はありません</span></div>`;
+        nextHtml = `<div class="my-shift-next is-none"><span class="my-shift-next-label">次の出勤</span><span>今後7日間の出勤予定はありません</span>${itoHtml}</div>`;
     } else {
         const d = new Date(next.date + 'T00:00:00');
         const dow = d.getDay();
@@ -3416,7 +3541,7 @@ function renderMyShiftCard() {
                 <span class="my-shift-next-label">次の出勤</span>
                 <span class="my-shift-next-date"><span class="${dowCls}">${d.getMonth() + 1}/${d.getDate()}（${dayNames[dow]}）</span></span>
                 <span class="my-shift-next-time">${formatShiftHour(next.startHour)}〜${endLabel}</span>
-                <span class="my-shift-next-badge">${badge}</span>
+                <span class="my-shift-next-tail"><span class="my-shift-next-badge">${badge}</span>${itoHtml}</span>
             </div>`;
     }
 
@@ -3473,6 +3598,7 @@ function renderMyShiftCard() {
     });
     const changeBtn = document.getElementById('myShiftChangeName');
     if (changeBtn) changeBtn.onclick = () => setMyEmployeeName(null);
+    itoWire(card);
 }
 
 // ==========================================
