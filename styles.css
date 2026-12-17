@@ -9014,13 +9014,26 @@ body.print-layout .shift-bar .shift-time {
    状態は data-mood（work / soon / sleep / idle）で app.js の itoMood() が決める。
    周期はすべて 12秒（ITO_SYNC_MS）の約数。開始位置は --ito-delay で時計に合わせる
    ---------------------------------------- */
-.ito-pet {
+/* いとは帯の中には入れず、帯を包む枠（.my-shift-next-wrap）の右下に重ねて置く。
+   行を取らないので帯の高さは変わらず、帯より背が高くても頭が切れない（帯は overflow: hidden）。
+   文字と重ならないよう、帯の側に舞台の幅ぶんの余白を空ける */
+.my-shift-next-wrap {
     position: relative;
-    flex: none;
-    --ito-walk: 52px; /* 歩く距離 = 舞台の幅 − いと 44px */
-    width: 96px;   /* 歩く余地を含めた舞台の幅 */
-    height: 56px;
-    margin: -8px 0 -8px auto; /* 帯の高さを増やさないよう上下にはみ出させる */
+    --ito-size: 64px;                                   /* いとの大きさ */
+    --ito-walk: 52px;                                   /* 歩く距離 */
+    --ito-stage: calc(var(--ito-size) + var(--ito-walk)); /* 舞台の幅 */
+}
+
+.my-shift-next.has-ito {
+    padding-right: calc(var(--ito-stage) + 12px);
+}
+
+.ito-pet {
+    position: absolute;
+    right: 6px;
+    bottom: 17px; /* 帯の下の余白 14px ＋ 帯の内側へ 3px */
+    width: var(--ito-stage);
+    height: var(--ito-size);
     padding: 0;
     border: 0;
     background: none;
@@ -9030,29 +9043,17 @@ body.print-layout .shift-bar .shift-time {
     -webkit-tap-highlight-color: transparent;
 }
 
-/* バッジといとは一組で右端に寄せる（帯が折り返す幅でも離れ離れにしない） */
-.my-shift-next-tail {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    margin-left: auto;
-}
-
-.my-shift-next-tail .ito-pet {
-    margin-left: 0;
-}
-
 /* ひと言が出ている間は、下敷きになるバッジを隠す（半分だけ覗くのを防ぐ） */
-.my-shift-next-tail:has(.ito-pet.is-talking) .my-shift-next-badge {
+.my-shift-next-wrap:has(.ito-pet.is-talking) .my-shift-next-badge {
     visibility: hidden;
 }
 
 .ito-walker {
     position: absolute;
-    left: 26px; /* 舞台の中央 */
+    left: calc(var(--ito-walk) / 2); /* 舞台の中央 */
     bottom: 0;
-    width: 44px;
-    height: 44px;
+    width: var(--ito-size);
+    height: var(--ito-size);
 }
 
 .ito-body {
@@ -9134,8 +9135,8 @@ body.print-layout .shift-bar .shift-time {
 /* 寝息: z を3つ、1秒ずつずらして頭の上から右上へ漂わせる */
 .ito-zzz {
     position: absolute;
-    right: 14px;
-    top: 14px;
+    right: calc(var(--ito-size) * 0.3);
+    top: calc(var(--ito-size) * 0.35);
     width: 0;
     height: 0;
     pointer-events: none;
@@ -9265,12 +9266,16 @@ body.print-layout .shift-bar .shift-time {
     100% { transform: translateY(0) scale(1, 1); }
 }
 
-/* スマホ: いとを帯の行に並べると1行増えて「自分のシフト」が縦に伸びる（主の指摘 12/17）。
-   そこで、いとは帯の右下に重ねて置き（行を取らない）、文字側は見出し語「次の出勤」を畳んで
-   空いた幅に収める。帯の高さは、いとが居ない時と同じになる */
+/* スマホ: 歩く距離を縮めて舞台を狭め、見出し語「次の出勤」も畳んで、日付・時刻・バッジを1行に収める
+   （いとを帯の行に並べていた時は1行増えて「自分のシフト」が縦に伸びた。主の指摘 12/17） */
 @media (max-width: 768px) {
+    .my-shift-next-wrap {
+        --ito-size: 56px;
+        --ito-walk: 16px;
+    }
+
     .my-shift-next.has-ito {
-        padding-right: 60px;
+        padding-right: calc(var(--ito-stage) + 4px);
         column-gap: 10px;
     }
 
@@ -9278,29 +9283,8 @@ body.print-layout .shift-bar .shift-time {
         display: none;
     }
 
-    .my-shift-next.has-ito .ito-pet {
-        --ito-walk: 16px;
-        position: absolute;
-        right: 4px;
-        bottom: 2px;
-        width: 56px;
-        height: 46px;
-        margin: 0;
-    }
-
-    .my-shift-next.has-ito .ito-walker {
-        left: 8px;
-        width: 40px;
-        height: 40px;
-    }
-
-    .my-shift-next.has-ito .ito-pet[data-mood="soon"] .ito-walker {
-        left: 0;
-    }
-
-    .my-shift-next.has-ito .ito-zzz {
-        right: 12px;
-        top: 12px;
+    .ito-pet {
+        right: 2px;
     }
 }
 

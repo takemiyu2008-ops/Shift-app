@@ -3356,7 +3356,7 @@ function markMyShiftBars() {
 // 主がフリーピックで作った1枚絵から切り抜いたもの（176px四方・背景透明・足元を下端に揃えてある）。
 // walk2 だけは walk1 の脚を寄せて作った合成（脚が交差する瞬間の形）。本物の2コマ目が来たら差し替える
 // 住所の末尾に ?ito=work|soon|sleep|idle を付けると、確認用に状態を固定できる
-const ITO_VER = '20261217f';
+const ITO_VER = '20261217g';
 // 動きの周期（styles.css の ito* アニメーション）はすべてこの約数にしてある。
 // カードを描き直しても動きが頭へ戻らないよう、時計に合わせた負の delay を渡すため
 const ITO_SYNC_MS = 12000;
@@ -3430,7 +3430,7 @@ function itoWire(root) {
             if (fresh) { pet.replaceWith(fresh); itoWire(parent); }
             else {
                 // おすわりの絵すら無い → いとを消し、帯に空けておいた場所も戻す
-                const band = pet.closest('.my-shift-next');
+                const band = parent && parent.querySelector('.my-shift-next');
                 if (band) band.classList.remove('has-ito');
                 pet.remove();
             }
@@ -3530,7 +3530,7 @@ function renderMyShiftCard() {
 
     let nextHtml;
     if (!next) {
-        nextHtml = `<div class="my-shift-next is-none${itoHtml ? ' has-ito' : ''}"><span class="my-shift-next-label">次の出勤</span><span>今後7日間の出勤予定はありません</span>${itoHtml}</div>`;
+        nextHtml = `<div class="my-shift-next is-none${itoHtml ? ' has-ito' : ''}"><span class="my-shift-next-label">次の出勤</span><span>今後7日間の出勤予定はありません</span></div>`;
     } else {
         const d = new Date(next.date + 'T00:00:00');
         const dow = d.getDay();
@@ -3548,7 +3548,7 @@ function renderMyShiftCard() {
                 <span class="my-shift-next-label">次の出勤</span>
                 <span class="my-shift-next-date"><span class="${dowCls}">${d.getMonth() + 1}/${d.getDate()}（${dayNames[dow]}）</span></span>
                 <span class="my-shift-next-time">${formatShiftHour(next.startHour)}〜${endLabel}</span>
-                <span class="my-shift-next-tail"><span class="my-shift-next-badge">${badge}</span>${itoHtml}</span>
+                <span class="my-shift-next-badge">${badge}</span>
             </div>`;
     }
 
@@ -3589,7 +3589,7 @@ function renderMyShiftCard() {
             <div class="my-shift-title">👤 ${esc(myName)}さんのシフト <span class="my-shift-title-sub">今日から7日間</span></div>
             <button type="button" class="my-shift-change-link" id="myShiftChangeName">名前を変更</button>
         </div>
-        ${nextHtml}
+        <div class="my-shift-next-wrap">${nextHtml}${itoHtml}</div>
         ${weekHtml}`;
 
     // 日をタップ → その週に切り替え、その日の行と自分のバーへ移動して強調
